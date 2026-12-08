@@ -1231,7 +1231,7 @@ export default function Admin() {
           {/* ══════════════════════════════════════════════
               TAB: CLIENTES
           ══════════════════════════════════════════════ */}
-          {tab === 'customers' && (
+          {tab === 'customers' && role === 'OWNER' && (
             <section>
               <div className="flex gap-3 mb-6 flex-wrap items-end">
                 <input

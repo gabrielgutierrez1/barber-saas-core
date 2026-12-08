@@ -1,8 +1,9 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, CalendarDays, Clock3, Scissors, ShieldCheck, Sparkles } from 'lucide-react';
 import { apiFetch, ApiError, money, SalonService, Salon } from '../lib/types';
 import { assertCheckoutOrigin } from '../lib/booking-return';
+import { continueBookingCheckout } from '../lib/booking-checkout';
 export function BookingWidget({ salon, services }: { salon: Salon; services: SalonService[] }) {
   const [professionals, setProfessionals] = useState<
     { id: string; name: string; services: { id: string }[] }[]
@@ -15,7 +16,7 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
       .catch((e) => setError(e.message));
     try {
       const saved = JSON.parse(localStorage.getItem('lastBooking') || 'null');
-      if (saved?.payload) setPending(saved);
+      if (saved?.payload || (saved?.id && saved?.bookingToken)) setPending(saved);
     } catch {}
   }, []);
   const [selected, setSelected] = useState(services[0]?.id || '');
@@ -24,6 +25,7 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
   const [hour, setHour] = useState('');
   const [loadingSlots, setLoadingSlots] = useState(false);
   const [loading, setLoading] = useState(false);
+  const submitting = useRef(false);
   const [error, setError] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -68,7 +70,9 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
   const current = services.find((v) => v.id === selected);
   async function reserve(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (submitting.current) return;
     if (!pending && (!current || !hour || !date || !professionalId)) return;
+    submitting.current = true;
     setError('');
     setLoading(true);
     let createdId = pending?.id;
@@ -80,7 +84,7 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
         Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
           b.toString(16).padStart(2, '0'),
         ).join('');
-      let saved = pending || {
+      const saved = pending || {
         bookingToken: token,
         payload: {
           serviceId: selected,
@@ -95,23 +99,12 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
       };
       localStorage.setItem('lastBooking', JSON.stringify(saved));
       setPending(saved);
-      const created = await apiFetch<{ id: string; status: string; expiresAt: string }>(
-        '/api/public/reservations',
-        { method: 'POST', body: JSON.stringify(saved.payload) },
-      );
-      createdId = created.id;
-      saved = { ...saved, ...created };
-      localStorage.setItem('lastBooking', JSON.stringify(saved));
-      setPending(saved);
-      if (created.status !== 'PENDING_PAYMENT') {
-        window.location.assign('/resultado');
-        return;
-      }
-      const checkout = await apiFetch<{ checkoutUrl: string }>(
-        `/api/public/reservations/${created.id}/checkout`,
-        { method: 'POST', body: JSON.stringify({ bookingToken: token }) },
-      );
-      window.location.assign(checkout.checkoutUrl);
+      const destination = await continueBookingCheckout(saved, (booking) => {
+        createdId = booking.id;
+        localStorage.setItem('lastBooking', JSON.stringify(booking));
+        setPending(booking);
+      });
+      window.location.assign(destination);
     } catch (err) {
       if (!createdId && err instanceof ApiError && err.status >= 400 && err.status < 500) {
         localStorage.removeItem('lastBooking');
@@ -122,6 +115,7 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
         err instanceof Error ? err.message : 'No pudimos iniciar el pago. Reintenta tu reserva.',
       );
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   }
@@ -272,9 +266,9 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
           <form onSubmit={reserve} className="p-8 md:p-12 lg:p-14 space-y-7">
             {pending && (
               <div className="status-info">
-                Tienes una reserva pendiente para {pending.payload.date} a las{' '}
-                {pending.payload.time}. Puedes reintentar el pago o cancelarla para elegir otra
-                hora.
+                Tienes una reserva guardada{pending.payload?.date && pending.payload?.time
+                  ? ` para ${pending.payload.date} a las ${pending.payload.time}` : ''}.
+                Consulta su estado o retoma el pago si aún está pendiente.
                 <div className="flex flex-wrap gap-4 mt-3">
                   <button
                     type="button"
@@ -286,6 +280,9 @@ export function BookingWidget({ salon, services }: { salon: Salon; services: Sal
                   </button>
                   <a className="underline font-semibold" href="/resultado">
                     Consultar estado
+                  </a>
+                  <a className="underline font-semibold" href="/mi-reserva">
+                    Recuperar mi reserva
                   </a>
                 </div>
               </div>

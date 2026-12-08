@@ -65,3 +65,46 @@ Antes de abrir al público, verifica entrega SMTP, recuperación de contraseña,
 ## Retorno de Mercado Pago
 
 Consulta [Checkout Pro: HTTPS, túneles y cambios de dominio](mercadopago-return.md) antes de activar pagos o cambiar el dominio público.
+
+### IP del cliente y proxy inverso
+
+`TRUST_PROXY_HOPS` acepta exclusivamente un entero decimal de `0` a `10`
+(sin espacios, signo ni ceros iniciales). Ausente o `0` ignora `X-Forwarded-For`
+y usa la IP de la conexión. Un valor inválido impide iniciar el backend.
+El máximo es un límite defensivo, no una recomendación de despliegue.
+
+Configura el número **exacto** de proxies confiables entre cliente y backend:
+cliente → Nginx → backend necesita `1`; cliente → balanceador → Nginx → backend,
+`2`, solamente si no existe una ruta más corta. Compose transmite esta variable.
+Mantén el puerto API en localhost/red privada y restringe su acceso al proxy.
+El proxy de entrada debe sobrescribir las cabeceras proporcionadas por el cliente
+(`X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`); los proxies internos
+solo deben aceptar tráfico del salto anterior y añadir su dirección validada.
+Para un único Nginx directamente expuesto al cliente:
+
+```nginx
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+No habilites un contador de saltos si hay acceso directo al backend o rutas de
+longitud variable: un cliente podría falsificar la IP utilizada por el rate limit.
+En esa topología se necesita una política explícita de IP/subredes confiables antes
+de habilitarlo. Ver [Express detrás de proxies](https://expressjs.com/en/guide/behind-proxies/).
+
+### Limpieza de imágenes de galería
+
+Las actualizaciones se serializan con un bloqueo PostgreSQL compartido entre
+instancias. Solo se consideran archivos UUID v4 `.webp` retirados por esa
+actualización; después del commit se vuelve a bloquear y leer la galería antes
+de borrarlos. Se conservan referencias restauradas por otra actualización. Un
+editor desactualizado recibe `409` si intenta reutilizar un archivo ya eliminado
+(debe subirlo nuevamente). No se borran cargas nuevas sin usar, URLs externas,
+enlaces simbólicos, directorios ni nombres inválidos. Si falla el guardado no se
+borra nada; si falla la limpieza se registra una advertencia y puede quedar un
+huérfano. No hay barridos masivos ni eliminación dentro del commit de contenido.
+
+`UPLOAD_DIR` debe ser un directorio administrado exclusivamente por el backend,
+compartido entre sus instancias. Las escrituras de galería deben pasar por este
+flujo; cambios manuales de base de datos o archivos no participan del bloqueo.

@@ -1,15 +1,19 @@
 import 'reflect-metadata';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DateTime } from 'luxon';
 import bcrypt from 'bcryptjs';
 import { testApp } from '../helpers/test-app';
+import { restoreEnvironment } from '../helpers/environment';
+import { continueBookingCheckout } from '../../../frontend/src/lib/booking-checkout';
+import { ApiError } from '../../../frontend/src/lib/types';
 
 test('instalación independiente: reservas, pagos y autenticación', { timeout: 90_000 }, async (t) => {
+  restoreEnvironment(t, ['MP_WEBHOOK_SECRET']);
   const { app, db } = await testApp(t);
   const { PaymentsService, PaymentProvider } = await import('../../dist/modules/payments/payments.js');
   const url = await app.getUrl();
@@ -224,6 +228,12 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     });
     assert.equal(login.status, 201);
     token = login.data.accessToken;
+  });
+  await t.test('padrón e historial requieren sesión y permiten OWNER', async () => {
+    for (const path of ['/api/admin/customers', '/api/admin/customers/history?email=client@example.com']) {
+      assert.equal((await request(path)).status, 401);
+      assert.equal((await request(path, undefined, token)).status, 200);
+    }
   });
   await t.test('panel y cliente coinciden en reservas vencidas', async () => {
     const r = await request('/api/public/reservations', body(s1.id, staff.id, '14:00'));
@@ -527,6 +537,12 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
 
       // Al actualizar la galería se eliminan del disco las imágenes locales huérfanas.
       const uploadDir = mkdtempSync(join(tmpdir(), 'salon-uploads-'));
+      const previousUploadDir = process.env.UPLOAD_DIR;
+      t.after(() => {
+        if (previousUploadDir === undefined) delete process.env.UPLOAD_DIR;
+        else process.env.UPLOAD_DIR = previousUploadDir;
+        rmSync(uploadDir, { recursive: true, force: true });
+      });
       process.env.UPLOAD_DIR = uploadDir;
       const oldImg = '11111111-1111-4111-8111-111111111111.webp';
       const keptImg = '22222222-2222-4222-8222-222222222222.webp';
@@ -566,4 +582,134 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     await request('/api/auth/logout', {}, token);
     assert.equal((await request('/api/admin/reservations', undefined, token)).status, 401);
   });
+});
+
+test('BUG-001: identidad inmutable de la solicitud', { timeout: 90_000 }, async (t) => {
+  const { app, db } = await testApp(t);
+  const { PaymentsService, PaymentProvider } = await import('../../dist/modules/payments/payments.js');
+  const { ReservationsService } = await import('../../dist/modules/reservations/reservations.js');
+  const reservations = app.get(ReservationsService);
+  await db.salon.update({ where: { id: 1 }, data: { timeZone: 'UTC' } });
+  const service = await db.service.create({ data: { name: 'Corte', price: 12000, durationMin: 30 } });
+  const otherService = await db.service.create({ data: { name: 'Barba', price: 8000, durationMin: 30 } });
+  const professionals = await Promise.all(['A', 'B'].map(name => db.professional.create({ data: {
+    name, openingHour: 0, closingHour: 24, workDays: [1, 2, 3, 4, 5, 6, 7],
+    services: { connect: [{ id: service.id }, { id: otherService.id }] },
+  } })));
+  const original = {
+    serviceId: service.id, professionalId: professionals[0].id,
+    date: DateTime.utc().plus({ days: 2 }).toISODate()!, time: '12:00',
+    customerName: 'Cliente', customerEmail: 'client@example.com',
+    customerPhone: '+56 9 1234 5678', bookingToken: randomBytes(32).toString('hex'),
+  };
+  const url = await app.getUrl();
+  const post = async (body: unknown, path = '/api/public/reservations') => {
+    const res = await fetch(url + path, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: res.status, data: await res.json() };
+  };
+  const results = await Promise.all([post(original), post(original)]);
+  assert.deepEqual(results.map(r => r.status), [201, 201]);
+  const id = results[0].data.id;
+  assert.equal(results[1].data.id, id);
+  assert.equal(await db.reservation.count(), 1);
+  const stored = await db.reservation.findUniqueOrThrow({ where: { id } });
+  assert.match(stored.initialRequestHash!, /^[a-f0-9]{64}$/);
+  for (const change of [
+    { date: DateTime.utc().plus({ days: 3 }).toISODate()! }, { time: '12:30' },
+    { serviceId: otherService.id }, { professionalId: professionals[1].id },
+    { customerName: 'Otro cliente' }, { customerEmail: 'other@example.com' },
+    { customerPhone: '+56999999999' }, { customerPhone: null },
+  ]) {
+    assert.equal((await post({ ...original, ...change })).status, 409, JSON.stringify(change));
+  }
+  const equivalent = await post({ ...original, customerName: ' Cliente ',
+    customerEmail: ' CLIENT@EXAMPLE.COM ', customerPhone: '+56(9)1234-5678',
+    serviceId: service.id.toUpperCase(), professionalId: professionals[0].id.toUpperCase() });
+  assert.equal(equivalent.status, 201);
+  assert.equal(equivalent.data.id, id);
+  const payments = app.get(PaymentsService), provider = app.get(PaymentProvider);
+  let checkoutCalls = 0;
+  provider.checkout = async () => {
+    checkoutCalls++;
+    return { preferenceId: `idempotency-preference-${checkoutCalls}`, checkoutUrl: 'https://example.com/checkout' };
+  };
+  await payments.checkout(id, original.bookingToken);
+  assert.equal((await post(original)).data.id, id);
+  await payments.checkout(id, original.bookingToken);
+  assert.equal(checkoutCalls, 1);
+  await payments.apply({ id: 'idempotency-payment', externalReference: id, status: 'approved',
+    amount: 12000, currency: 'CLP', updatedAt: new Date() });
+  const move = { professionalId: professionals[1].id,
+    date: DateTime.utc().plus({ days: 3 }).toISODate()!, time: '15:00' };
+  assert.equal((await post({ ...move, bookingToken: original.bookingToken },
+    `/api/public/reservations/${id}/move`)).status, 201);
+  const moved = await db.reservation.findUniqueOrThrow({ where: { id } });
+  const emails = await db.emailJob.count();
+  const retry = await post(original);
+  assert.equal(retry.status, 201);
+  assert.equal(retry.data.id, id);
+  assert.equal(retry.data.status, 'CONFIRMED');
+  assert.equal((await post({ ...original, ...move })).status, 409);
+  assert.deepEqual(await db.reservation.findUniqueOrThrow({ where: { id } }), moved);
+  assert.equal(moved.initialRequestHash, stored.initialRequestHash);
+  assert.equal(await db.reservation.count(), 1);
+  assert.equal(await db.emailJob.count(), emails);
+  assert.equal(await db.paymentAttempt.count(), 1);
+  assert.equal(checkoutCalls, 1);
+
+  // Legacy rows retain NULL; neither moved nor unchanged rows prove an original request.
+  await db.reservation.update({ where: { id }, data: { initialRequestHash: null } });
+  for (const body of [original, { ...original, ...move }]) {
+    await assert.rejects(reservations.create(body), { status: 409 });
+  }
+  assert.equal((await reservations.status(id, original.bookingToken)).status, 'CONFIRMED');
+  assert.equal((await reservations.owned(id, original.bookingToken)).initialRequestHash, null);
+  const legacyToken = randomBytes(32).toString('hex');
+  const legacy = await db.reservation.create({ data: {
+    serviceId: service.id, professionalId: professionals[0].id, serviceName: service.name,
+    customerName: original.customerName, customerEmail: original.customerEmail,
+    startsAt: stored.startsAt, endsAt: stored.endsAt, expiresAt: stored.expiresAt,
+    priceSnapshot: service.price, customerPhone: stored.customerPhone,
+    bookingTokenHash: createHash('sha256').update(legacyToken).digest('hex'),
+  } });
+  assert.equal(legacy.initialRequestHash, null);
+  await assert.rejects(reservations.create({ ...original, bookingToken: legacyToken }), { status: 409 });
+  assert.equal((await reservations.status(legacy.id, legacyToken)).id, legacy.id);
+  // The HTTP checkout route validates the public return origin before calling the stub provider.
+  process.env.PUBLIC_WEB_URL = 'https://booking.example.com';
+  // Exercise the same frontend continuation used by reserve(), against the real HTTP API.
+  const paths: string[] = [];
+  const frontendRequest = async <T>(path: string, init?: RequestInit): Promise<T> => {
+    paths.push(path);
+    const response = await fetch(url + path, {
+      ...init, headers: { 'Content-Type': 'application/json', Origin: 'https://booking.example.com' },
+    });
+    const data = await response.json();
+    if (!response.ok) throw new ApiError(data.message, response.status);
+    return data as T;
+  };
+  const legacySaved = { id: legacy.id, bookingToken: legacyToken, payload: {
+    ...original, bookingToken: legacyToken,
+  } };
+  const beforeRetryCount = await db.reservation.count();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(await continueBookingCheckout(legacySaved, () => {}, frontendRequest), 'https://example.com/checkout');
+  }
+  assert.equal(checkoutCalls, 2); // One preference for the modern booking, one for legacy.
+  assert.equal(await db.reservation.count(), beforeRetryCount);
+  assert.equal((await db.reservation.findUniqueOrThrow({ where: { id: legacy.id } })).initialRequestHash, null);
+  assert.deepEqual(paths, Array(2).fill([
+    `/api/public/reservations/${legacy.id}/status`, `/api/public/reservations/${legacy.id}/checkout`,
+  ]).flat());
+  await reservations.cancel(legacy.id, 'customer');
+  assert.equal((await reservations.status(legacy.id, legacyToken)).status, 'CANCELLED');
+  assert.equal(await continueBookingCheckout(legacySaved, () => {}, frontendRequest), '/resultado');
+  await assert.rejects(continueBookingCheckout({ ...legacySaved, bookingToken: 'f'.repeat(64) }, () => {}, frontendRequest), { status: 404 });
+  assert.equal(checkoutCalls, 2);
+  assert.equal(await db.reservation.count(), beforeRetryCount);
+  const noPhone = { ...original, time: '18:00', customerPhone: undefined,
+    bookingToken: randomBytes(32).toString('hex') };
+  const absent = await reservations.create(noPhone);
+  assert.equal((await reservations.create({ ...noPhone, customerPhone: null } as any)).id, absent.id);
 });

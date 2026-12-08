@@ -3,6 +3,7 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import helmet from 'helmet';
+import { trustProxyHops } from './common/trust-proxy';
 import { publicWebUrl } from './common/web-url';
 import { AppModule, ApiErrors } from './app';
 async function main() {
@@ -16,9 +17,9 @@ async function main() {
     throw new Error('MP_WEBHOOK_URL requiere HTTPS');
   if (process.env.ACCESS_TOKEN && (!process.env.MP_WEBHOOK_SECRET || !process.env.MP_WEBHOOK_URL))
     throw new Error('Configura firma y URL de webhooks antes de activar pagos');
+  const proxyHops = trustProxyHops(process.env.TRUST_PROXY_HOPS);
   const app = await NestFactory.create(AppModule);
-  if (process.env.TRUST_PROXY_HOPS)
-    app.getHttpAdapter().getInstance().set('trust proxy', Number(process.env.TRUST_PROXY_HOPS));
+  app.getHttpAdapter().getInstance().set('trust proxy', proxyHops);
   app.use(helmet());
   app.use((_req: any, res: any, next: () => void) => {
     res.setHeader('Cache-Control', 'no-store');

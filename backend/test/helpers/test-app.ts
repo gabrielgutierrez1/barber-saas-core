@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { restoreEnvironment } from './environment';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import type { TestContext } from 'node:test';
@@ -13,6 +14,7 @@ export async function testApp(t: TestContext) {
   const url = new URL(process.env.TEST_DATABASE_URL);
   if (!/(^|_)test($|_)/.test(url.pathname.slice(1)))
     throw new Error('TEST_DATABASE_URL debe identificar una base con nombre test');
+  restoreEnvironment(t, ['DATABASE_URL', 'JWT_SECRET', 'BACKGROUND_JOBS', 'PUBLIC_WEB_URL', 'ACCESS_TOKEN']);
   const schema = `smtp_test_${randomUUID().replaceAll('-', '')}`;
   url.searchParams.set('schema', schema);
   const databaseUrl = url.href;

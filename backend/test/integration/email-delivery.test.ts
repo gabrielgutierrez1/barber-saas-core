@@ -4,11 +4,13 @@ import { randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { testApp } from '../helpers/test-app';
+import { restoreEnvironment } from '../helpers/environment';
 
 test('SMTP real: recuperación completa mediante Mailpit', { timeout: 60_000 }, async (t) => {
   const api = process.env.MAILPIT_API_URL;
   if (!api || !process.env.SMTP_HOST)
     throw new Error('Define MAILPIT_API_URL y SMTP_HOST de Mailpit de pruebas');
+  restoreEnvironment(t, ['SMTP_USER', 'SMTP_PASSWORD', 'SMTP_SECURE', 'SMTP_FROM']);
   // Never pass inherited provider credentials to a test SMTP server.
   delete process.env.SMTP_USER;
   delete process.env.SMTP_PASSWORD;

@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import {
   IsBoolean,
   IsEmail,
@@ -36,6 +37,7 @@ export class CreateReservationDto {
   @IsString() @Matches(/^\d{4}-\d{2}-\d{2}$/) date!: string;
   @IsString() @Matches(/^([01]\d|2[0-3]):(00|30)$/) time!: string;
   @IsString() @MinLength(2) @MaxLength(100) customerName!: string;
+  @Transform(({ value }) => typeof value === 'string' ? value.trim().toLowerCase() : value)
   @IsEmail() @MaxLength(180) customerEmail!: string;
   @IsOptional() @IsString() @Matches(/^\+?[0-9 ()-]{7,25}$/) customerPhone?: string;
 }

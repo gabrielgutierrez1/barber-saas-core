@@ -1,17 +1,34 @@
-import { BadRequestException, Body, ConflictException, Controller, Get, Module, Param, ParseUUIDPipe, Patch, Post, Query, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, Logger, Module, Param, ParseUUIDPipe, Patch, Post, Query, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { Prisma } from '@prisma/client';
 import { DateTime } from 'luxon';
 import bcrypt from 'bcryptjs';
 import { randomBytes } from 'node:crypto';
-import { unlink } from 'node:fs/promises';
+import { lstatSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { Database } from '../../common/database';
+import { Database, lock } from '../../common/database';
 import { busyWhere, effectiveStatus } from '../../common/time';
 import { AdminGuard, AdminRequest, AuthModule, hashToken, OwnerGuard } from '../auth/auth';
 import { AgendaDto, ContentDto, CustomerQueryDto, NotificationSearchDto, PaymentSearchDto, ProfileDto, RecoverBookingDto } from './dtos';
 const reservationSelect = { id: true, customerName: true, customerEmail: true, customerPhone: true, serviceName: true, serviceId: true, professionalId: true, professional: { select: { name: true } }, startsAt: true, endsAt: true, status: true, expiresAt: true, priceSnapshot: true } satisfies Prisma.ReservationSelect;
 const emptyContent = { address: '', about: '', cancellationPolicy: '', privacyPolicy: '', faqs: [], gallery: [] };
+const LOCAL_IMAGE = /^\/api\/public\/images\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.webp)$(?![\s\S])/;
+function localImage(url: unknown): string | undefined {
+  return typeof url === 'string' ? LOCAL_IMAGE.exec(url)?.[1] : undefined;
+}
+function galleryFiles(gallery: unknown): Set<string> {
+  return new Set((Array.isArray(gallery) ? gallery : []).flatMap(item => {
+    const file = localImage(item?.url);
+    return file ? [file] : [];
+  }));
+}
+function regularImage(path: string): boolean {
+  try { return lstatSync(path).isFile(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
 export function dateRange(date: string, zone: string, days = 1) {
   const start = DateTime.fromISO(date, { zone }).startOf('day');
   if (!start.isValid) throw new BadRequestException('Fecha inválida');
@@ -42,20 +59,47 @@ export class ExperienceController {
   constructor(private db: Database) {}
   @Patch('content') @UseGuards(OwnerGuard)
   async content(@Body() dto: ContentDto) {
-    const prev = await this.db.siteContent.findUnique({ where: { id: 1 } });
     const data = { ...dto, faqs: dto.faqs.map(f => ({ ...f })), gallery: dto.gallery.map(g => ({ ...g })) };
-    const saved = await this.db.siteContent.upsert({ where: { id: 1 }, create: { id: 1, ...data }, update: data });
-    const kept = new Set(dto.gallery.map(g => g.url));
-    const oldGallery = Array.isArray(prev?.gallery) ? (prev.gallery as { url?: string }[]) : [];
-    for (const item of oldGallery) {
-      if (item.url?.startsWith('/api/public/images/') && !kept.has(item.url)) {
-        const file = item.url.slice('/api/public/images/'.length);
-        if (/^[0-9a-f-]{36}\.webp$/.test(file))
-          await unlink(resolve(process.env.UPLOAD_DIR || 'uploads', file)).catch(() => {});
+    const directory = resolve(process.env.UPLOAD_DIR || 'uploads');
+    const { saved, removed } = await this.db.$transaction(async tx => {
+      await lock(tx, 'site-content-images');
+      // A stale editor must not restore a reference to an already deleted file.
+      for (const item of dto.gallery) {
+        const file = localImage(item.url);
+        if (file && !regularImage(resolve(directory, file)))
+          throw new ConflictException('Una imagen local ya no está disponible; vuelve a subirla');
+      }
+      const prev = await tx.siteContent.findUnique({ where: { id: 1 } });
+      const kept = galleryFiles(data.gallery);
+      const removed = [...galleryFiles(prev?.gallery)].filter(file => !kept.has(file));
+      const saved = await tx.siteContent.upsert({ where: { id: 1 }, create: { id: 1, ...data }, update: data });
+      return { saved, removed };
+    });
+    // Only delete after the content commit succeeds. Reacquire the same database
+    // lock across instances, then recheck references: another writer may have
+    // restored an image between commit and cleanup. No directory-wide scan.
+    if (removed.length) {
+      try {
+        await this.db.$transaction(async tx => {
+          await lock(tx, 'site-content-images');
+          const current = await tx.siteContent.findUnique({ where: { id: 1 } });
+          const kept = galleryFiles(current?.gallery);
+          for (const file of removed) {
+            if (kept.has(file)) continue;
+            const path = resolve(directory, file);
+            // Synchronous, bounded filesystem work keeps the lock through unlink.
+            // Never follow symlinks or remove directories/special files.
+            if (regularImage(path)) unlinkSync(path);
+          }
+        });
+      } catch (error) {
+        // The content is already committed. Prefer an orphan to data loss.
+        Logger.warn('No se completó la limpieza de imágenes locales', 'ExperienceController');
       }
     }
     return saved;
   }
+
   @Get('profile') profile(@Req() req: AdminRequest) {
     return this.db.user.findUniqueOrThrow({ where: { id: req.admin.id }, select: { name: true, email: true, role: true } });
   }
