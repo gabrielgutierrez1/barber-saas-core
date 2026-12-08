@@ -5,8 +5,10 @@ import nodemailer from 'nodemailer';
 import { DateTime } from 'luxon';
 import type { ReservationStatus } from '@prisma/client';
 import { testApp } from '../helpers/test-app';
+import { restoreEnvironment } from '../helpers/environment';
 
 test('cola de notificaciones: fallos, reintentos y reservas', { timeout: 60_000 }, async (t) => {
+  restoreEnvironment(t, ['SMTP_HOST', 'SMTP_FROM', 'SMTP_USER', 'SMTP_PASSWORD']);
   process.env.SMTP_HOST = 'smtp.invalid';
   process.env.SMTP_FROM = 'no-reply@salon.test';
   delete process.env.SMTP_USER;

@@ -2,13 +2,18 @@ import 'reflect-metadata';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DateTime } from 'luxon';
 import bcrypt from 'bcryptjs';
 import { testApp } from '../helpers/test-app';
+import { restoreEnvironment } from '../helpers/environment';
 import { continueBookingCheckout } from '../../../frontend/src/lib/booking-checkout';
 import { ApiError } from '../../../frontend/src/lib/types';
 
 test('instalación independiente: reservas, pagos y autenticación', { timeout: 90_000 }, async (t) => {
+  restoreEnvironment(t, ['MP_WEBHOOK_SECRET']);
   const { app, db } = await testApp(t);
   const { PaymentsService, PaymentProvider } = await import('../../dist/modules/payments/payments.js');
   const url = await app.getUrl();
@@ -224,6 +229,12 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     assert.equal(login.status, 201);
     token = login.data.accessToken;
   });
+  await t.test('padrón e historial requieren sesión y permiten OWNER', async () => {
+    for (const path of ['/api/admin/customers', '/api/admin/customers/history?email=client@example.com']) {
+      assert.equal((await request(path)).status, 401);
+      assert.equal((await request(path, undefined, token)).status, 200);
+    }
+  });
   await t.test('panel y cliente coinciden en reservas vencidas', async () => {
     const r = await request('/api/public/reservations', body(s1.id, staff.id, '14:00'));
     await db.reservation.update({ where: { id: r.data.id }, data: { expiresAt: new Date(0) } });
@@ -405,6 +416,20 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
       ).status,
       403,
     );
+    assert.equal(
+      (await request('/api/admin/customers', undefined, login.data.accessToken)).status,
+      403,
+    );
+    assert.equal(
+      (
+        await request(
+          '/api/admin/customers/history?email=client@example.com',
+          undefined,
+          login.data.accessToken,
+        )
+      ).status,
+      403,
+    );
   });
   await t.test('recuperación utiliza token de un solo uso', async () => {
     await request('/api/auth/forgot-password', { email: 'staff@example.com' });
@@ -509,6 +534,48 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
         201,
       );
       await db.service.update({ where: { id: s1.id }, data: { active: true } });
+
+      // Al actualizar la galería se eliminan del disco las imágenes locales huérfanas.
+      const uploadDir = mkdtempSync(join(tmpdir(), 'salon-uploads-'));
+      const previousUploadDir = process.env.UPLOAD_DIR;
+      t.after(() => {
+        if (previousUploadDir === undefined) delete process.env.UPLOAD_DIR;
+        else process.env.UPLOAD_DIR = previousUploadDir;
+        rmSync(uploadDir, { recursive: true, force: true });
+      });
+      process.env.UPLOAD_DIR = uploadDir;
+      const oldImg = '11111111-1111-4111-8111-111111111111.webp';
+      const keptImg = '22222222-2222-4222-8222-222222222222.webp';
+      writeFileSync(join(uploadDir, oldImg), 'old');
+      writeFileSync(join(uploadDir, keptImg), 'kept');
+      const patchContent = async (gallery: { url: string; caption: string }[]) =>
+        fetch(`${url}/api/admin/content`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            address: 'Av. Principal 123',
+            about: 'Barbería',
+            cancellationPolicy: 'Política',
+            privacyPolicy: 'Privacidad',
+            faqs: [],
+            gallery,
+          }),
+        });
+      assert.equal(
+        (
+          await patchContent([
+            { url: `/api/public/images/${oldImg}`, caption: 'Foto 1' },
+            { url: `/api/public/images/${keptImg}`, caption: 'Foto 2' },
+          ])
+        ).status,
+        200,
+      );
+      assert.equal(
+        (await patchContent([{ url: `/api/public/images/${keptImg}`, caption: 'Foto 2' }])).status,
+        200,
+      );
+      assert.equal(existsSync(join(uploadDir, oldImg)), false);
+      assert.equal(existsSync(join(uploadDir, keptImg)), true);
     },
   );
   await t.test('cerrar sesión revoca el JWT', async () => {
@@ -610,9 +677,7 @@ test('BUG-001: identidad inmutable de la solicitud', { timeout: 90_000 }, async 
   await assert.rejects(reservations.create({ ...original, bookingToken: legacyToken }), { status: 409 });
   assert.equal((await reservations.status(legacy.id, legacyToken)).id, legacy.id);
   // The HTTP checkout route validates the public return origin before calling the stub provider.
-  const previousWebUrl = process.env.PUBLIC_WEB_URL;
   process.env.PUBLIC_WEB_URL = 'https://booking.example.com';
-  t.after(() => { process.env.PUBLIC_WEB_URL = previousWebUrl; });
   // Exercise the same frontend continuation used by reserve(), against the real HTTP API.
   const paths: string[] = [];
   const frontendRequest = async <T>(path: string, init?: RequestInit): Promise<T> => {

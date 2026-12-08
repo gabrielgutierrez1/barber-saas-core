@@ -368,7 +368,7 @@ export default function Admin() {
   }
 
   useEffect(() => {
-    if (token && tab === 'customers') void run(() => loadCustomers());
+    if (token && tab === 'customers' && role === 'OWNER') void run(() => loadCustomers());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, token]);
 
@@ -682,9 +682,7 @@ export default function Admin() {
                     ['content', 'Contenido web'],
                     ['users', 'Usuarios'],
                   ]
-                : [
-                    ['customers', 'Clientes'],
-                  ]),
+                : []),
               ['account', 'Mi cuenta'],
             ].map(([key, label]) => (
               <button
@@ -1233,7 +1231,7 @@ export default function Admin() {
           {/* ══════════════════════════════════════════════
               TAB: CLIENTES
           ══════════════════════════════════════════════ */}
-          {tab === 'customers' && (
+          {tab === 'customers' && role === 'OWNER' && (
             <section>
               <div className="flex gap-3 mb-6 flex-wrap items-end">
                 <input
