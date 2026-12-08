@@ -17,6 +17,7 @@ import {
   DefaultValuePipe,
 } from '@nestjs/common';
 import { DateTime } from 'luxon';
+import { createHash } from 'node:crypto';
 import { Database, lock, Tx } from '../../common/database';
 import { BookingTokenDto, CreateReservationDto, DateQueryDto } from '../../common/dtos';
 import { CustomerMoveDto, CustomerSlotsDto, MoveSlotsDto, MoveDto, ReviewDto } from '../../common/management-dtos';
@@ -136,16 +137,20 @@ export class ReservationsService {
   async create(dto: CreateReservationDto) {
     const bookingTokenHash = hashToken(dto.bookingToken);
     const customerEmail = dto.customerEmail.trim().toLowerCase();
+    const customerName = dto.customerName.trim();
+    // Preserve the international prefix; ignore only phone formatting separators.
+    const customerPhone = dto.customerPhone?.replace(/[ ()-]/g, '') || null;
+    const initialRequestHash = createHash('sha256').update(JSON.stringify([
+      'reservation:v1', dto.serviceId.toLowerCase(), dto.professionalId.toLowerCase(),
+      dto.date, dto.time, customerName, customerEmail, customerPhone,
+    ])).digest('hex');
     return this.db.$transaction(async (tx) => {
       await lock(tx, 'agenda');
       const prior = await tx.reservation.findUnique({ where: { bookingTokenHash } });
       if (prior) {
-        if (
-          prior.customerEmail !== customerEmail ||
-          prior.serviceId !== dto.serviceId ||
-          prior.professionalId !== dto.professionalId
-        )
-          throw new ConflictException('Token de reserva inválido');
+        // Legacy rows have no provable original request. Never infer it from a moved booking.
+        if (!prior.initialRequestHash || prior.initialRequestHash !== initialRequestHash)
+          throw new ConflictException('El token no corresponde a una solicitud original verificable');
         return {
           id: prior.id,
           bookingToken: dto.bookingToken,
@@ -160,10 +165,11 @@ export class ReservationsService {
           serviceId: service.id,
           professionalId: dto.professionalId,
           serviceName: service.name,
-          customerName: dto.customerName.trim(),
+          customerName,
           customerEmail,
-          customerPhone: dto.customerPhone,
+          customerPhone,
           bookingTokenHash,
+          initialRequestHash,
           priceSnapshot: service.price,
           startsAt,
           endsAt,

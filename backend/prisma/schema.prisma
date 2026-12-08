@@ -92,6 +92,7 @@ model Reservation {
   status ReservationStatus @default(PENDING_PAYMENT)
   expiresAt DateTime @db.Timestamptz(3)
   bookingTokenHash String @unique
+  initialRequestHash String?
   priceSnapshot Int
   checkoutKey String @unique @default(uuid()) @db.Uuid
   preferenceId String? @unique
