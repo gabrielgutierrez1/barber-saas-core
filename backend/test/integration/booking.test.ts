@@ -5,6 +5,8 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { DateTime } from 'luxon';
 import bcrypt from 'bcryptjs';
 import { testApp } from '../helpers/test-app';
+import { continueBookingCheckout } from '../../../frontend/src/lib/booking-checkout';
+import { ApiError } from '../../../frontend/src/lib/types';
 
 test('instalación independiente: reservas, pagos y autenticación', { timeout: 90_000 }, async (t) => {
   const { app, db } = await testApp(t);
@@ -607,10 +609,40 @@ test('BUG-001: identidad inmutable de la solicitud', { timeout: 90_000 }, async 
   assert.equal(legacy.initialRequestHash, null);
   await assert.rejects(reservations.create({ ...original, bookingToken: legacyToken }), { status: 409 });
   assert.equal((await reservations.status(legacy.id, legacyToken)).id, legacy.id);
-  await payments.checkout(legacy.id, legacyToken);
-  assert.equal(checkoutCalls, 2);
+  // The HTTP checkout route validates the public return origin before calling the stub provider.
+  const previousWebUrl = process.env.PUBLIC_WEB_URL;
+  process.env.PUBLIC_WEB_URL = 'https://booking.example.com';
+  t.after(() => { process.env.PUBLIC_WEB_URL = previousWebUrl; });
+  // Exercise the same frontend continuation used by reserve(), against the real HTTP API.
+  const paths: string[] = [];
+  const frontendRequest = async <T>(path: string, init?: RequestInit): Promise<T> => {
+    paths.push(path);
+    const response = await fetch(url + path, {
+      ...init, headers: { 'Content-Type': 'application/json', Origin: 'https://booking.example.com' },
+    });
+    const data = await response.json();
+    if (!response.ok) throw new ApiError(data.message, response.status);
+    return data as T;
+  };
+  const legacySaved = { id: legacy.id, bookingToken: legacyToken, payload: {
+    ...original, bookingToken: legacyToken,
+  } };
+  const beforeRetryCount = await db.reservation.count();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(await continueBookingCheckout(legacySaved, () => {}, frontendRequest), 'https://example.com/checkout');
+  }
+  assert.equal(checkoutCalls, 2); // One preference for the modern booking, one for legacy.
+  assert.equal(await db.reservation.count(), beforeRetryCount);
+  assert.equal((await db.reservation.findUniqueOrThrow({ where: { id: legacy.id } })).initialRequestHash, null);
+  assert.deepEqual(paths, Array(2).fill([
+    `/api/public/reservations/${legacy.id}/status`, `/api/public/reservations/${legacy.id}/checkout`,
+  ]).flat());
   await reservations.cancel(legacy.id, 'customer');
   assert.equal((await reservations.status(legacy.id, legacyToken)).status, 'CANCELLED');
+  assert.equal(await continueBookingCheckout(legacySaved, () => {}, frontendRequest), '/resultado');
+  await assert.rejects(continueBookingCheckout({ ...legacySaved, bookingToken: 'f'.repeat(64) }, () => {}, frontendRequest), { status: 404 });
+  assert.equal(checkoutCalls, 2);
+  assert.equal(await db.reservation.count(), beforeRetryCount);
   const noPhone = { ...original, time: '18:00', customerPhone: undefined,
     bookingToken: randomBytes(32).toString('hex') };
   const absent = await reservations.create(noPhone);

@@ -36,3 +36,16 @@ cada campo, normalización, ausencia de teléfono, reprogramación confirmada a 
 día/hora/profesional, ausencia de correos/pagos duplicados y acceso/checkout/
 cancelación de registros sin huella. Las pruebas usan PostgreSQL descartable y
 aplican las migraciones reales en esquemas aleatorios.
+
+## Retomar pago desde el formulario
+
+Cuando `lastBooking` tiene ID y token, el formulario consulta `/status` y utiliza
+`/checkout` solamente para `PENDING_PAYMENT`. Nunca reenvía el payload de creación
+ni modifica la fecha/hora de esa reserva. Esto incluye reservas anteriores a la
+migración y referencias guardadas sin payload. Los demás estados llevan a
+`/resultado`; un token inválido conserva la referencia y ofrece recuperar la
+reserva en `/mi-reserva`. Si el checkout devuelve 409, se consulta de nuevo el
+estado para detectar vencimiento o confirmación concurrente, sin repetir checkout.
+Las solicitudes sin ID conservan el flujo de creación y persisten el ID antes de
+pedir checkout. Las pruebas frontend se ejecutan en CI después del build y la
+integración comprueba el flujo frontend con una reserva legacy real sin huella.
