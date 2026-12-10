@@ -1,4 +1,7 @@
 'use client';
+import { refreshPaymentHistory, type PaymentHistory } from '../../lib/payment-history';
+import { reconciliationMessage, type ReconciliationResult } from '../../lib/payment-reconciliation';
+import { financialLabel } from '../../lib/payment-finance';
 import { FormEvent, ReactNode, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { DateTime } from 'luxon';
@@ -26,6 +29,7 @@ type Reservation = {
   status: string;
   priceSnapshot: number;
   reviewHoldsSlot?: boolean;
+  approvedPaymentId?: string | null;
   payments?: { id: string }[];
   serviceName: string;
   professionalId?: string;
@@ -48,7 +52,8 @@ type AgendaEntry = {
 };
 type Dashboard = {
   todayCount: number;
-  review: number;
+  agendaReview: number;
+  financialReview: number;
   approvedGrossMonth: number;
   capacityMinutes: number;
   occupiedMinutes: number;
@@ -70,6 +75,8 @@ type Payment = {
   amount: number;
   currency: string;
   reviewRequired?: boolean;
+  financialStatus: string;
+  refundedAmount: number | null;
   providerUpdatedAt: string | null;
   reservation: Reservation & { service: { id: string; name: string } };
 };
@@ -212,7 +219,7 @@ export default function Admin() {
     [busy, setBusy] = useState(false),
     [tab, setTab] = useState('reservations'),
     [reset, setReset] = useState('');
-  const [details, setDetails] = useState<{ payments: any[]; audit: any[] } | null>(null);
+  const [details, setDetails] = useState<PaymentHistory | null>(null);
 
   // Reservation filters
   const [filterStatus, setFilterStatus] = useState('');
@@ -316,6 +323,22 @@ export default function Admin() {
     await apiFetch(path, { method, headers: headers(), body: JSON.stringify(body) });
     await reload();
     setNotice('Cambios guardados');
+  }
+
+  async function reconcilePayments(reservationId: string) {
+    const result = await apiFetch<ReconciliationResult>(`/api/admin/reservations/${reservationId}/reconcile`, {
+      method: 'POST', headers: headers(), body: JSON.stringify({}),
+    });
+    setNotice(reconciliationMessage(result));
+    await reload();
+    if (tab === 'payments') await loadPayments();
+    if (details?.reservationId === reservationId) {
+      const [payments, audit] = await Promise.all([
+        apiFetch<any[]>(`/api/admin/reservations/${reservationId}/payments`, { headers: headers() }),
+        apiFetch<any[]>(`/api/admin/reservations/${reservationId}/audit`, { headers: headers() }),
+      ]);
+      setDetails((current) => refreshPaymentHistory(current, { reservationId, payments, audit }));
+    }
   }
 
   async function login(f: FormData) {
@@ -788,10 +811,10 @@ export default function Admin() {
                             className="btn-outline"
                             disabled={busy}
                             onClick={() =>
-                              void run(() => save(`/api/admin/reservations/${r.id}/reconcile`, {}))
+                              void run(() => reconcilePayments(r.id))
                             }
                           >
-                            Comprobar pagos
+                            Verificar en Mercado Pago
                           </button>
                           <button
                             className="btn-outline"
@@ -802,7 +825,7 @@ export default function Admin() {
                                   apiFetch<any[]>(`/api/admin/reservations/${r.id}/payments`, { headers: headers() }),
                                   apiFetch<any[]>(`/api/admin/reservations/${r.id}/audit`, { headers: headers() }),
                                 ]);
-                                setDetails({ payments, audit });
+                                setDetails({ reservationId: r.id, payments, audit });
                               })
                             }
                           >
@@ -892,7 +915,8 @@ export default function Admin() {
                     {(r.status === 'PAYMENT_REVIEW' || (r.payments && r.payments.length > 0)) &&
                       role === 'OWNER' && (
                         <details className="mt-4">
-                          <summary>Resolver revisión</summary>
+                          <summary>Decidir estado de la reserva</summary>
+                          <p>Esta decisión no verifica devoluciones. Devuelve el dinero en Mercado Pago y consulta su estado.</p>
                           <Form
                             disabled={busy}
                             onSubmit={(f) => {
@@ -921,13 +945,13 @@ export default function Admin() {
                               defaultValue={r.status === 'CANCELLED' ? 'CANCELLED' : 'CONFIRMED'}
                             >
                               {r.status !== 'CANCELLED' && (
-                                <option value="CONFIRMED">Confirmar horario y pago</option>
+                                <option value="CONFIRMED">Confirmar reserva con pago válido</option>
                               )}
                               <option value="CANCELLED">Cancelar reserva</option>
                             </select>
                             <Field
                               name="note"
-                              label="Motivo y gestión de devolución, si corresponde"
+                              label="Nota administrativa (no acredita devolución)"
                             />
                             <button className="btn-dark">Guardar decisión</button>
                           </Form>
@@ -959,10 +983,12 @@ export default function Admin() {
               {details && (
                 <aside className="surface p-6 mt-6">
                   <h2 className="serif text-2xl">Historial de pagos y acciones</h2>
+                  <p>Reserva consultada: {details.reservationId}</p>
                   {details.payments.map((p) => (
                     <p key={p.id}>
-                      Pago {p.id}: {p.status} · {money(p.amount)}
-                      {p.reviewRequired ? ' · Revisión pendiente' : ''}
+                      Pago {p.id}: {p.status} · {Number(p.amount).toLocaleString('es-CL')} {p.currency}
+                      {' · '}{financialLabel(p)}
+                      {p.refundedAmount != null && <> · Devuelto: {p.refundedAmount} {p.currency}{['REFUND_REQUIRED', 'PARTIAL_REFUND'].includes(p.financialStatus) ? <> · Pendiente: {Math.max(0, Number(p.amount) - Number(p.refundedAmount))} {p.currency}</> : null}</>}
                     </p>
                   ))}
                   {details.audit.map((a) => (
@@ -1183,14 +1209,19 @@ export default function Admin() {
               </div>
               {dashboard ? (
                 <>
-                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+                  <div className="grid sm:grid-cols-2 xl:grid-cols-5 gap-4 mb-8">
                     <div className="surface p-6 text-center">
                       <p className="mini-label text-[#898b82] mb-2">CITAS HOY</p>
                       <p className="serif text-5xl">{dashboard.todayCount}</p>
                     </div>
                     <div className="surface p-6 text-center">
-                      <p className="mini-label text-[#898b82] mb-2">EN REVISIÓN</p>
-                      <p className="serif text-5xl text-[#c67a4d]">{dashboard.review}</p>
+                      <p className="mini-label text-[#898b82] mb-2">REVISIONES DE AGENDA</p>
+                      <p className="serif text-5xl text-[#c67a4d]">{dashboard.agendaReview}</p>
+                    </div>
+                    <div className="surface p-6 text-center">
+                      <p className="mini-label text-[#898b82] mb-2">INCIDENTES FINANCIEROS PENDIENTES</p>
+                      <p className="serif text-5xl text-[#c67a4d]">{dashboard.financialReview}</p>
+                      <p className="text-sm">Intentos de pago que requieren atención, incluso con reserva confirmada o cancelada.</p>
                     </div>
                     <div className="surface p-6 text-center">
                       <p className="mini-label text-[#898b82] mb-2">INGRESOS MES</p>
@@ -1340,11 +1371,14 @@ export default function Admin() {
                             <p className="text-sm text-[#77796f]">{fmtDT(p.reservation.startsAt)}</p>
                           </div>
                           <div className="text-right">
-                            <p className="font-bold">{money(p.amount)}</p>
+                            <p className="font-bold">{Number(p.amount).toLocaleString('es-CL')} {p.currency}</p>
                             <p className="text-sm">
-                              {p.status}
-                              {p.reviewRequired ? ' · Revisión pendiente' : ''}
+                              Reserva: {p.reservation.status === 'CONFIRMED' ? 'Confirmada' : p.reservation.status === 'CANCELLED' ? 'Cancelada' : p.reservation.status} · Pago: {p.status}
+                              {p.reservation.approvedPaymentId && p.reservation.approvedPaymentId !== p.id && ['approved', 'refunded'].includes(p.status) ? ' · Pago duplicado/secundario' : ''}
+                              {' · '}{financialLabel(p)}
+                      {p.refundedAmount != null && <> · Devuelto: {p.refundedAmount} {p.currency}{['REFUND_REQUIRED', 'PARTIAL_REFUND'].includes(p.financialStatus) ? <> · Pendiente: {Math.max(0, Number(p.amount) - Number(p.refundedAmount))} {p.currency}</> : null}</>}
                             </p>
+                            <button className="btn-outline" disabled={busy} onClick={() => void run(() => reconcilePayments(p.reservation.id))}>Verificar en Mercado Pago</button>
                             {p.providerUpdatedAt && <p className="text-xs text-[#898b82]">{fmtDT(p.providerUpdatedAt)}</p>}
                           </div>
                         </div>

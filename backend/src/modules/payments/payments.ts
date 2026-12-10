@@ -17,6 +17,7 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  Req,
   ServiceUnavailableException,
   UnauthorizedException,
   UseGuards,
@@ -32,7 +33,7 @@ import {
   ReservationsModule,
   ReservationsService,
 } from '../reservations/reservations';
-import { Reservation } from '@prisma/client';
+import { FinancialStatus, Reservation } from '@prisma/client';
 export interface ProviderPayment {
   id: string;
   externalReference: string;
@@ -40,6 +41,51 @@ export interface ProviderPayment {
   amount: number;
   currency: string;
   updatedAt: Date;
+  refundedAmount?: number;
+}
+const paymentStatuses = new Set([
+  'pending',
+  'approved',
+  'authorized',
+  'in_process',
+  'in_mediation',
+  'rejected',
+  'cancelled',
+  'refunded',
+  'charged_back',
+]);
+class IncompletePaymentEvidence extends BadGatewayException {
+  constructor() {
+    super('Información de pago insuficiente o contradictoria');
+  }
+}
+function validPaymentFields(p: ProviderPayment): boolean {
+  return Boolean(
+    p &&
+      typeof p.id === 'string' &&
+      p.id.trim() &&
+      typeof p.externalReference === 'string' &&
+      p.externalReference.trim() &&
+      paymentStatuses.has(p.status) &&
+      Number.isFinite(p.amount) &&
+      p.amount > 0 &&
+      typeof p.currency === 'string' &&
+      /^[A-Z]{3}$/.test(p.currency) &&
+      p.updatedAt instanceof Date &&
+      Number.isFinite(p.updatedAt.getTime()),
+  );
+}
+function incompleteRefundEvidence(p: ProviderPayment): boolean {
+  const amount = p.refundedAmount;
+  return (
+    (amount !== undefined && (!Number.isFinite(amount) || amount < 0 || amount > p.amount)) ||
+    (['approved', 'refunded'].includes(p.status) && amount === undefined) ||
+    (p.status === 'refunded' && amount !== p.amount) ||
+    (p.status === 'approved' && amount === p.amount) ||
+    (!['approved', 'refunded', 'charged_back'].includes(p.status) &&
+      amount !== undefined &&
+      amount > 0)
+  );
 }
 @Injectable()
 export class PaymentProvider {
@@ -78,14 +124,19 @@ export class PaymentProvider {
   }
   async get(id: string): Promise<ProviderPayment> {
     const p = await new Payment(this.client()).get({ id });
-    return {
+    if (!p || p.id === undefined || p.id === null) throw new IncompletePaymentEvidence();
+    if (String(p.id) !== id) throw new BadGatewayException('Identidad de pago inconsistente');
+    const evidence: ProviderPayment = {
       id: String(p.id),
       externalReference: p.external_reference || '',
-      status: p.status || 'pending',
-      amount: Number(p.transaction_amount),
+      status: p.status!,
+      amount: p.transaction_amount!,
+      refundedAmount: p.transaction_amount_refunded,
       currency: p.currency_id || '',
-      updatedAt: new Date(p.date_last_updated || p.date_created || ''),
+      updatedAt: new Date(p.date_last_updated || ''),
     };
+    if (!validPaymentFields(evidence)) throw new IncompletePaymentEvidence();
+    return evidence;
   }
   async search(reference: string) {
     const result = await new Payment(this.client()).search({
@@ -96,7 +147,19 @@ export class PaymentProvider {
         criteria: 'desc',
       },
     });
-    return (result.results || []).map((p) => String(p.id));
+    if (!result || !Array.isArray(result.results))
+      throw new BadGatewayException('Respuesta de búsqueda de pagos inválida');
+    return result.results.map((p) => {
+      const id = p?.id;
+      if (
+        !(
+          (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) ||
+          (typeof id === 'string' && /^[1-9]\d{0,29}$/.test(id))
+        )
+      )
+        throw new BadGatewayException('Identificador de búsqueda de pagos inválido');
+      return String(id);
+    });
   }
 }
 @Injectable()
@@ -166,12 +229,12 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async apply(p: ProviderPayment) {
-    if (
-      !/^(?:[0-9a-f-]{36}:)?[0-9a-f-]{36}$/i.test(p.externalReference) ||
-      !Number.isFinite(p.updatedAt.getTime())
-    )
-      return { ignored: true };
+  async apply(p: ProviderPayment, actor = 'provider') {
+    if (!validPaymentFields(p)) {
+      console.error(JSON.stringify({ event: 'payment_evidence_incomplete' }));
+      return { insufficient: true };
+    }
+    if (!/^(?:[0-9a-f-]{36}:)?[0-9a-f-]{36}$/i.test(p.externalReference)) return { ignored: true };
     return this.db.$transaction(async (tx) => {
       await lock(tx, 'agenda');
       const r = await tx.reservation.findUnique({
@@ -183,9 +246,69 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       const prior = await tx.paymentAttempt.findUnique({ where: { id: p.id } });
       if (prior && prior.reservationId !== r.id)
         throw new ConflictException('Pago asociado a otra reserva');
-      if (prior && prior.providerUpdatedAt >= p.updatedAt) return { duplicate: true };
+      if (prior && (Number(prior.amount) !== p.amount || prior.currency !== p.currency))
+        throw new ConflictException('Importe o moneda del pago cambió');
+      if ((prior || p.refundedAmount !== undefined) && incompleteRefundEvidence(p)) {
+        console.error(
+          JSON.stringify({
+            event: 'payment_evidence_incomplete',
+            reservationId: r.id,
+            paymentId: p.id,
+          }),
+        );
+        return { insufficient: true };
+      }
+      // A chargeback is a separate incident, even if its snapshot omits or resets refund totals.
+      const refunded =
+        p.status === 'charged_back' &&
+        prior?.refundedAmount != null &&
+        (p.refundedAmount === undefined || p.refundedAmount < Number(prior.refundedAmount))
+          ? Number(prior.refundedAmount)
+          : p.refundedAmount;
+      if (prior && prior.providerUpdatedAt > p.updatedAt) return { ignored: true };
+      if (
+        prior?.verifiedAt &&
+        prior.providerUpdatedAt.getTime() === p.updatedAt.getTime() &&
+        !(
+          prior.financialStatus === 'UNVERIFIED' &&
+          prior.status === p.status &&
+          prior.refundedAmount === null &&
+          p.refundedAmount !== undefined
+        )
+      ) {
+        if (
+          prior.status !== p.status ||
+          (prior.refundedAmount === null
+            ? refunded !== undefined
+            : Number(prior.refundedAmount) !== refunded)
+        )
+          return { insufficient: true };
+        return prior.financialStatus === 'UNVERIFIED' && ['approved', 'refunded'].includes(p.status)
+          ? { insufficient: true }
+          : { duplicate: true };
+      }
       if (
         prior &&
+        ['approved', 'refunded', 'charged_back'].includes(prior.status) &&
+        !['approved', 'refunded', 'charged_back', 'in_mediation'].includes(p.status)
+      )
+        return { insufficient: true };
+      const sufficient =
+        refunded !== undefined &&
+        Number.isFinite(refunded) &&
+        refunded >= 0 &&
+        refunded <= p.amount;
+      // Never discard verified cumulative refund evidence, even on a newer inconsistent snapshot.
+      if (
+        prior?.refundedAmount != null &&
+        (!sufficient || refunded! < Number(prior.refundedAmount))
+      )
+        throw new ConflictException('Evidencia de devolución regresiva');
+      if (
+        prior?.verifiedAt &&
+        (prior.refundedAmount === null
+          ? refunded === undefined
+          : Number(prior.refundedAmount) === refunded) &&
         prior.status === p.status &&
         Number(prior.amount) === p.amount &&
         prior.currency === p.currency
@@ -203,20 +326,56 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         effectiveStatus(r) === 'PENDING_PAYMENT';
       const isReversed = ['refunded', 'charged_back'].includes(p.status);
       const isPrimary = r.approvedPaymentId === p.id;
+      let available = false;
+      if (
+        p.status === 'approved' &&
+        sufficient &&
+        refunded === 0 &&
+        !mismatch &&
+        !r.approvedPaymentId &&
+        effectiveStatus(r) === 'PENDING_PAYMENT'
+      ) {
+        const overlap = {
+          professionalId: r.professionalId,
+          startsAt: { lt: r.endsAt },
+          endsAt: { gt: r.startsAt },
+        };
+        available =
+          !(await tx.reservation.findFirst({
+            where: { ...overlap, id: { not: r.id }, ...busyWhere() },
+          })) && !(await tx.scheduleBlock.findFirst({ where: overlap }));
+      }
+      const financialStatus: FinancialStatus =
+        p.status === 'charged_back'
+          ? 'CHARGEBACK'
+          : !sufficient
+            ? 'UNVERIFIED'
+            : p.status === 'refunded' && refunded === p.amount
+              ? 'REFUNDED'
+              : refunded! > 0 && refunded! < p.amount
+                ? 'PARTIAL_REFUND'
+                : p.status === 'approved' && refunded === 0
+                  ? (isPrimary && r.status === 'CONFIRMED' && !mismatch) || available
+                    ? 'APPLIED'
+                    : 'REFUND_REQUIRED'
+                  : 'UNVERIFIED';
       const reviewRequired =
-        p.status === 'approved'
-          ? mismatch ||
-            r.status === 'CANCELLED' ||
-            effectiveStatus(r) !== 'PENDING_PAYMENT' ||
-            Boolean(prior)
-          : isReversed
-            ? isPrimary && r.status !== 'CANCELLED'
-            : false;
+        financialStatus !== 'APPLIED' &&
+        financialStatus !== 'REFUNDED' &&
+        (financialStatus !== 'UNVERIFIED' ||
+          ['approved', 'refunded', 'in_mediation'].includes(p.status) ||
+          Boolean(prior?.reviewRequired));
+      const financial = {
+        financialStatus,
+        refundedAmount: sufficient ? refunded : null,
+        verifiedAt: new Date(),
+      };
       await tx.paymentAttempt.upsert({
         where: { id: p.id },
         create: {
           id: p.id,
           reservationId: r.id,
+          ...financial,
           status: p.status,
           reviewRequired,
           amount: p.amount,
@@ -224,6 +383,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           providerUpdatedAt: p.updatedAt,
         },
         update: {
+          ...financial,
           status: p.status,
           amount: p.amount,
           currency: p.currency,
@@ -231,6 +391,42 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           reviewRequired,
         },
       });
+      if (
+        !prior ||
+        prior.financialStatus !== financialStatus ||
+        (prior.refundedAmount === null
+          ? refunded !== undefined
+          : Number(prior.refundedAmount) !== refunded)
+      ) {
+        await tx.auditEvent.create({
+          data: {
+            actorId: actor,
+            action: 'FINANCIAL_VERIFICATION',
+            reservationId: r.id,
+            note: JSON.stringify({
+              paymentId: p.id,
+              before: prior?.financialStatus ?? null,
+              after: financialStatus,
+              amount: p.amount,
+              currency: p.currency,
+              refundedAmount: financial.refundedAmount,
+              providerUpdatedAt: p.updatedAt,
+              verifiedAt: financial.verifiedAt,
+            }),
+          },
+        });
+      }
+      if (
+        p.status === 'approved' &&
+        (financialStatus === 'PARTIAL_REFUND' || financialStatus === 'UNVERIFIED')
+      ) {
+        if (isPrimary && r.status !== 'CANCELLED')
+          await tx.reservation.update({
+            where: { id: r.id },
+            data: { status: 'PAYMENT_REVIEW', reviewHoldsSlot: holds },
+          });
+        return financialStatus === 'UNVERIFIED' ? { insufficient: true } : { review: true };
+      }
       if (
         mismatch &&
         (!prior || Number(prior.amount) !== p.amount || prior.currency !== p.currency)
@@ -270,10 +466,6 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       }
       if (p.status === 'approved') {
         if (r.approvedPaymentId && r.approvedPaymentId !== p.id) {
-          await tx.reservation.update({
-            where: { id: r.id },
-            data: { status: 'PAYMENT_REVIEW', reviewHoldsSlot: holds },
-          });
           await tx.auditEvent.create({
             data: {
               actorId: 'provider',
@@ -286,19 +478,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           return { review: true };
         }
         if (r.approvedPaymentId === p.id) return { received: true };
-        let status: 'CONFIRMED' | 'PAYMENT_REVIEW' = 'PAYMENT_REVIEW';
-        if (effectiveStatus(r) === 'PENDING_PAYMENT') {
-          const overlap = {
-            professionalId: r.professionalId,
-            startsAt: { lt: r.endsAt },
-            endsAt: { gt: r.startsAt },
-          };
-          const clash = await tx.reservation.findFirst({
-            where: { ...overlap, id: { not: r.id }, ...busyWhere() },
-          });
-          const block = await tx.scheduleBlock.findFirst({ where: overlap });
-          if (!clash && !block) status = 'CONFIRMED';
-        }
+        const status = available ? 'CONFIRMED' : 'PAYMENT_REVIEW';
         await tx.reservation.update({
           where: { id: r.id },
           data: {
@@ -309,7 +489,10 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         });
         await tx.paymentAttempt.update({
           where: { id: p.id },
-          data: { reviewRequired: status === 'PAYMENT_REVIEW' },
+          data: {
+            reviewRequired: status === 'PAYMENT_REVIEW',
+            financialStatus: status === 'CONFIRMED' ? 'APPLIED' : 'REFUND_REQUIRED',
+          },
         });
         if (status === 'PAYMENT_REVIEW')
           await tx.auditEvent.create({
@@ -329,14 +512,25 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         await tx.auditEvent.create({
           data: {
             actorId: 'provider',
-            action: p.status === 'refunded' ? 'REFUND_RECORDED' : 'CHARGEBACK_RECORDED',
+            action:
+              p.status === 'charged_back'
+                ? 'CHARGEBACK_RECORDED'
+                : financialStatus === 'REFUNDED'
+                  ? 'REFUND_RECORDED'
+                  : 'REFUND_UNVERIFIED',
             reservationId: r.id,
             note: `Pago ${p.id}: ${p.status}`,
           },
         });
         if (r.status === 'CANCELLED') {
           // Expected outcome of a cancellation: record it, do not reopen the case.
-          await notifyReservation(tx, r, 'Devolución registrada');
+          await notifyReservation(
+            tx,
+            r,
+            financialStatus === 'REFUNDED'
+              ? `Devolución completa verificada del pago ${p.id}`
+              : `Incidente financiero pendiente de revisión del pago ${p.id}`,
+          );
         } else if (isPrimary) {
           await tx.reservation.update({
             where: { id: r.id },
@@ -374,31 +568,82 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
               });
             }
           }
-          await notifyReservation(tx, r, 'Devolución registrada');
+          await notifyReservation(
+            tx,
+            r,
+            financialStatus === 'REFUNDED'
+              ? `Devolución completa verificada del pago ${p.id}`
+              : `Incidente financiero pendiente de revisión del pago ${p.id}`,
+          );
         }
       }
-      return { received: true };
+      return incompleteRefundEvidence(p) ? { insufficient: true } : { received: true };
     });
   }
-  async reconcile(id: string) {
+  async reconcile(id: string, actor = 'provider') {
     const r = await this.db.reservation.findUnique({ where: { id } });
     if (!r) throw new NotFoundException();
-    const ids = await this.provider.search(r.legacyReference || id);
+    const known = await this.db.paymentAttempt.findMany({
+      where: { reservationId: id },
+      select: { id: true },
+    });
+    let searched: string[] = [];
+    let searchFailed = false;
+    try {
+      searched = await this.provider.search(r.legacyReference || id);
+    } catch {
+      searchFailed = true;
+      console.error(JSON.stringify({ event: 'payment_search_failed', reservationId: id }));
+    }
+    const ids = [...new Set([...known.map((p) => p.id), ...searched])];
     // One failing payment must not hide the others (e.g. a later approved retry).
-    let failed = 0;
+    let failed = 0,
+      verified = 0,
+      duplicates = 0,
+      ignored = 0,
+      insufficient = 0;
     for (const paymentId of ids) {
       try {
-        await this.apply(await this.provider.get(paymentId));
-      } catch {
-        failed++;
+        const evidence = await this.provider.get(paymentId);
+        if (evidence.id !== paymentId || evidence.externalReference !== (r.legacyReference || id))
+          throw new ConflictException('Evidencia de otro pago o reserva');
+        const result = await this.apply(evidence, actor);
+        if ('insufficient' in result) {
+          insufficient++;
+          console.error(
+            JSON.stringify({ event: 'payment_evidence_incomplete', reservationId: id, paymentId }),
+          );
+        } else if ('ignored' in result) {
+          ignored++;
+          console.error(
+            JSON.stringify({ event: 'payment_evidence_ignored', reservationId: id, paymentId }),
+          );
+        } else if ('duplicate' in result) duplicates++;
+        else verified++;
+      } catch (error) {
+        if (error instanceof IncompletePaymentEvidence) insufficient++;
+        else failed++;
         console.error(
-          JSON.stringify({ event: 'payment_apply_failed', reservationId: id, paymentId }),
+          JSON.stringify({
+            event:
+              error instanceof IncompletePaymentEvidence
+                ? 'payment_evidence_incomplete'
+                : 'payment_apply_failed',
+            reservationId: id,
+            paymentId,
+          }),
         );
       }
     }
-    if (failed && failed === ids.length)
-      throw new BadGatewayException('No se pudo conciliar ningún pago');
-    return { checked: ids.length, failed };
+    return {
+      checked: ids.length,
+      verified,
+      duplicates,
+      failed,
+      ignored,
+      insufficient,
+      searchFailed,
+    };
   }
   private async tick() {
     if (this.running || !process.env.ACCESS_TOKEN) return;
@@ -462,7 +707,9 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException('Firma inválida');
     }
     if ((type || body.type) !== 'payment') return { ignored: true };
-    return this.apply(await this.provider.get(id));
+    const evidence = await this.provider.get(id);
+    if (evidence.id !== id) throw new BadGatewayException('Evidencia de otro pago');
+    return this.apply(evidence);
   }
 }
 @Controller()
@@ -498,8 +745,8 @@ export class PaymentsController {
   }
   @Post('api/admin/reservations/:id/reconcile')
   @UseGuards(AdminGuard, OwnerGuard)
-  reconcile(@Param('id', ParseUUIDPipe) id: string) {
-    return this.payments.reconcile(id);
+  reconcile(@Param('id', ParseUUIDPipe) id: string, @Req() req: { admin: { id: string } }) {
+    return this.payments.reconcile(id, req.admin.id);
   }
   @Get('api/admin/reservations/:id/payments')
   @UseGuards(AdminGuard, OwnerGuard)

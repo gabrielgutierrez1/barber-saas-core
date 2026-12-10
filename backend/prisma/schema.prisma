@@ -109,12 +109,23 @@ model Reservation {
   @@index([professionalId, startsAt, endsAt])
   @@index([status, expiresAt])
 }
+enum FinancialStatus {
+  UNVERIFIED
+  APPLIED
+  REFUND_REQUIRED
+  PARTIAL_REFUND
+  REFUNDED
+  CHARGEBACK
+}
 model PaymentAttempt {
   id String @id // Provider payment ID; each retry is independent.
   reservationId String @db.Uuid
   reservation Reservation @relation(fields:[reservationId], references:[id])
   status String
   amount Decimal @db.Decimal(20, 6)
+  financialStatus FinancialStatus @default(UNVERIFIED)
+  refundedAmount Decimal? @db.Decimal(20, 6)
+  verifiedAt DateTime? @db.Timestamptz(3)
   reviewRequired Boolean @default(false)
   currency String
   providerUpdatedAt DateTime @db.Timestamptz(3)

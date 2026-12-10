@@ -10,7 +10,7 @@ import { Database, lock } from '../../common/database';
 import { busyWhere, effectiveStatus } from '../../common/time';
 import { AdminGuard, AdminRequest, AuthModule, hashToken, OwnerGuard } from '../auth/auth';
 import { AgendaDto, ContentDto, CustomerQueryDto, NotificationSearchDto, PaymentSearchDto, ProfileDto, RecoverBookingDto } from './dtos';
-const reservationSelect = { id: true, customerName: true, customerEmail: true, customerPhone: true, serviceName: true, serviceId: true, professionalId: true, professional: { select: { name: true } }, startsAt: true, endsAt: true, status: true, expiresAt: true, priceSnapshot: true } satisfies Prisma.ReservationSelect;
+const reservationSelect = { id: true, approvedPaymentId: true, customerName: true, customerEmail: true, customerPhone: true, serviceName: true, serviceId: true, professionalId: true, professional: { select: { name: true } }, startsAt: true, endsAt: true, status: true, expiresAt: true, priceSnapshot: true } satisfies Prisma.ReservationSelect;
 const emptyContent = { address: '', about: '', cancellationPolicy: '', privacyPolicy: '', faqs: [], gallery: [] };
 const LOCAL_IMAGE = /^\/api\/public\/images\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.webp)$(?![\s\S])/;
 function localImage(url: unknown): string | undefined {
@@ -123,10 +123,11 @@ export class ExperienceController {
   @Get('dashboard') @UseGuards(OwnerGuard) async dashboard() {
     const salon = await this.db.salon.findUniqueOrThrow({ where: { id: 1 } });
     const start = DateTime.now().setZone(salon.timeZone).startOf('day'), end = start.plus({ days: 1 });
-    const [today, upcoming, review, payments, professionals, blocks] = await Promise.all([
+    const [today, upcoming, agendaReview, financialReview, payments, professionals, blocks] = await Promise.all([
       this.db.reservation.findMany({ where: { startsAt: { gte: start.toJSDate(), lt: end.toJSDate() }, ...busyWhere() }, select: reservationSelect }),
       this.db.reservation.findMany({ where: { startsAt: { gte: new Date() }, ...busyWhere() }, select: reservationSelect, take: 8, orderBy: { startsAt: 'asc' } }),
       this.db.reservation.count({ where: { status: 'PAYMENT_REVIEW' } }),
+      this.db.paymentAttempt.count({ where: { reviewRequired: true, financialStatus: { not: 'REFUNDED' } } }),
       this.db.paymentAttempt.aggregate({ where: { status: 'approved', currency: 'CLP', providerUpdatedAt: { gte: start.startOf('month').toJSDate() } }, _sum: { amount: true } }),
       this.db.professional.findMany({ where: { active: true } }),
       this.db.scheduleBlock.findMany({ where: { startsAt: { lt: end.toJSDate() }, endsAt: { gt: start.toJSDate() } } }),
@@ -142,7 +143,7 @@ export class ExperienceController {
         if (today.some(x => x.professionalId === p.id && x.startsAt < b && x.endsAt > a)) occupiedMinutes += 30;
       }
     }
-    return { todayCount: today.length, review, approvedGrossMonth: payments._sum.amount || 0, capacityMinutes, occupiedMinutes, upcoming, timeZone: salon.timeZone };
+    return { todayCount: today.length, agendaReview, financialReview, approvedGrossMonth: payments._sum.amount || 0, capacityMinutes, occupiedMinutes, upcoming, timeZone: salon.timeZone };
   }
   @Get('customers') @UseGuards(OwnerGuard) async customers(@Query() dto: CustomerQueryDto) {
     const where: Prisma.ReservationWhereInput = dto.q ? { OR: [{ customerName: { contains: dto.q, mode: 'insensitive' } }, { customerEmail: { contains: dto.q, mode: 'insensitive' } }, { customerPhone: { contains: dto.q } }] } : {};

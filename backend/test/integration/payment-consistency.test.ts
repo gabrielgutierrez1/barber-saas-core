@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { DateTime } from 'luxon';
 import { testApp } from '../helpers/test-app';
 
@@ -59,49 +59,206 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
     amount,
     currency,
     status: 'approved',
+    refundedAmount: 0,
     updatedAt: new Date('2026-01-01'),
   });
-  await t.test('PAY-001: worker retries a failed scan without duplicate confirmations', async t => {
-    const r = await reservations.create(dto('08:00'));
-    await db.reservation.update({ where: { id: r.id }, data: { preferenceId: 'worker-test' } });
-    const worker = payments as unknown as { tick(): Promise<void>; running: boolean };
-    const previousToken = process.env.ACCESS_TOKEN;
-    process.env.ACCESS_TOKEN = 'mock-only';
-    t.after(() => {
-      if (previousToken === undefined) delete process.env.ACCESS_TOKEN;
-      else process.env.ACCESS_TOKEN = previousToken;
-    });
-    const logs = t.mock.method(console, 'error', () => {});
-    const originalScan = db.reservation.findMany;
-    let failScan = true;
-    db.reservation.findMany = new Proxy(originalScan, {
-      apply(target, thisArg, args) {
-        if (failScan) {
-          failScan = false;
-          throw new Error('database unavailable');
-        }
-        return Reflect.apply(target, thisArg, args);
-      },
-    });
-    t.after(() => { db.reservation.findMany = originalScan; });
-    t.mock.method(provider, 'search', async () => ['worker-payment']);
-    const get = t.mock.method(provider, 'get', async () => payment('worker-payment', r.id));
-    await worker.tick();
-    assert.equal(worker.running, false);
-    assert.equal(logs.mock.callCount(), 1);
-    assert.equal((await fresh(r.id)).status, 'PENDING_PAYMENT');
-    get.mock.mockImplementationOnce(async () => { throw new Error('timeout'); });
-    await worker.tick();
-    assert.equal((await fresh(r.id)).status, 'PENDING_PAYMENT');
-    assert.equal(await db.paymentAttempt.count({ where: { reservationId: r.id } }), 0);
-    await worker.tick();
+  await t.test(
+    'PAY-002: evidencia autenticada, parcial, timeout, identidad y concurrencia',
+    async (t) => {
+      const r = await reservations.create(dto('07:00'));
+      const p = payment('77002', r.id);
+      await payments.apply(p);
+      await reservations.cancel(r.id, 'owner');
+      const row = () => db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } });
+      t.mock.method(provider, 'search', async () => []); // Known payments must still be reconciled.
+      const get = t.mock.method(provider, 'get', async () => p);
+      await reservations.review(r.id, { status: 'CANCELLED', note: 'Ya devolví' }, 'owner');
+      assert.equal((await row()).financialStatus, 'REFUND_REQUIRED');
+      assert.equal((await row()).reviewRequired, true);
+      assert.equal(await free('07:00'), true);
+      get.mock.mockImplementationOnce(async () => {
+        throw new Error('timeout');
+      });
+      assert.equal((await payments.reconcile(r.id)).failed, 1);
+      assert.equal((await row()).financialStatus, 'REFUND_REQUIRED');
+      for (const evidence of [
+        { ...p, id: 'another-payment' },
+        { ...p, externalReference: '11111111-1111-4111-8111-111111111111' },
+        { ...p, amount: 1 },
+        { ...p, currency: 'USD' },
+      ]) {
+        get.mock.mockImplementationOnce(async () => ({
+          ...evidence,
+          status: 'refunded',
+          refundedAmount: 12000,
+          updatedAt: new Date('2026-02-01'),
+        }));
+        assert.equal((await payments.reconcile(r.id)).failed, 1);
+        assert.equal((await row()).financialStatus, 'REFUND_REQUIRED');
+      }
+      get.mock.mockImplementationOnce(async () => ({
+        ...p,
+        refundedAmount: 4000,
+        updatedAt: new Date('2026-02-01'),
+      }));
+      await payments.reconcile(r.id, 'verifier-owner');
+      assert.equal((await row()).financialStatus, 'PARTIAL_REFUND');
+      assert.equal(Number((await row()).refundedAmount), 4000);
+      assert.equal((await row()).reviewRequired, true);
+      assert.equal(
+        await db.emailJob.count({
+          where: { text: { contains: 'Devolución completa verificada' }, key: { contains: r.id } },
+        }),
+        0,
+      );
+      const entered = deferred(),
+        release = deferred();
+      get.mock.mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return { ...p, refundedAmount: 5000, updatedAt: new Date('2026-02-02') };
+      });
+      const old = payments.reconcile(r.id, 'verifier-owner');
+      await entered.promise;
+      // An in-flight provider request holds no agenda lock.
+      await reservations.review(r.id, { status: 'CANCELLED', note: 'Aún pendiente' }, 'owner');
+      const full = {
+        ...p,
+        status: 'refunded',
+        refundedAmount: 12000,
+        updatedAt: new Date('2026-02-03'),
+      };
+      await payments.apply(full);
+      release.resolve();
+      await old;
+      const secret = process.env.MP_WEBHOOK_SECRET;
+      process.env.MP_WEBHOOK_SECRET = 'pay002-webhook-test';
+      t.after(() => {
+        if (secret === undefined) delete process.env.MP_WEBHOOK_SECRET;
+        else process.env.MP_WEBHOOK_SECRET = secret;
+      });
+      const ts = Date.now();
+      const requestId = 'pay002-request';
+      const signature = createHmac('sha256', 'pay002-webhook-test')
+        .update(`id:${p.id};request-id:${requestId};ts:${ts};`)
+        .digest('hex');
+      const beforeWebhook = await db.auditEvent.count();
+      for (const snapshot of [full, full, p]) {
+        get.mock.mockImplementationOnce(async () => snapshot);
+        await payments.webhook(p.id, `ts=${ts},v1=${signature}`, requestId, {
+          type: 'payment',
+          data: { id: p.id },
+        });
+      }
+      assert.equal(await db.auditEvent.count(), beforeWebhook);
+      assert.equal((await row()).financialStatus, 'REFUNDED');
+      assert.equal((await row()).reviewRequired, false);
+      assert.equal(Number((await row()).refundedAmount), 12000);
+      const audits = await db.auditEvent.count({ where: { reservationId: r.id } });
+      const notifications = await db.emailJob.count();
+      await payments.apply(full);
+      assert.equal(await db.auditEvent.count({ where: { reservationId: r.id } }), audits);
+      assert.equal(await db.emailJob.count(), notifications);
+      await assert.rejects(payments.apply({ ...p, updatedAt: new Date('2026-02-04') }));
+      assert.equal((await row()).financialStatus, 'REFUNDED');
+      await payments.apply({ ...p, status: 'charged_back', updatedAt: new Date('2026-02-05') });
+      assert.equal((await row()).financialStatus, 'CHARGEBACK');
+      assert.equal((await row()).reviewRequired, true);
+      assert.equal(Number((await row()).refundedAmount), 12000);
+      assert.ok(
+        await db.auditEvent.findFirst({
+          where: {
+            reservationId: r.id,
+            actorId: 'verifier-owner',
+            action: 'FINANCIAL_VERIFICATION',
+          },
+        }),
+      );
+    },
+  );
+  await t.test(
+    'PAY-002: refunded sin importe no demuestra devolución; contracargo es independiente',
+    async () => {
+      const r = await reservations.create(dto('07:30'));
+      const p = payment('missing-evidence', r.id);
+      await reservations.cancel(r.id, 'owner');
+      await payments.apply({ ...p, status: 'refunded', refundedAmount: undefined });
+      let row = await db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } });
+      assert.equal(row.financialStatus, 'UNVERIFIED');
+      assert.equal(row.reviewRequired, true);
+      await payments.apply({ ...p, status: 'charged_back', updatedAt: new Date('2026-02-01') });
+      await reservations.review(r.id, { status: 'CANCELLED', note: 'Gestionado' }, 'owner');
+      row = await db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } });
+      assert.equal(row.financialStatus, 'CHARGEBACK');
+      assert.equal(row.reviewRequired, true);
+    },
+  );
+  await t.test('PAY-002: pago parcial no sirve para confirmar; un segundo pago válido sí', async () => {
+    const r = await reservations.create(dto('06:00'));
+    const p = payment('partial-primary', r.id);
+    await payments.apply({ ...p, refundedAmount: undefined });
+    // Retry can enrich an incomplete snapshot without changing its provider version.
+    await payments.apply(p);
     assert.equal((await fresh(r.id)).status, 'CONFIRMED');
-    const notifications = await db.emailJob.count();
-    await worker.tick();
-    assert.equal((await fresh(r.id)).approvedPaymentId, 'worker-payment');
-    assert.equal(await db.paymentAttempt.count({ where: { reservationId: r.id } }), 1);
-    assert.equal(await db.emailJob.count(), notifications);
+    await payments.apply({ ...p, refundedAmount: 1000, updatedAt: new Date('2026-02-01') });
+    assert.equal((await fresh(r.id)).status, 'PAYMENT_REVIEW');
+    await assert.rejects(reservations.review(r.id, { status: 'CONFIRMED', note: 'Pago parcial' }, 'owner'));
+    await payments.apply(payment('valid-secondary', r.id));
+    await reservations.review(r.id, { status: 'CONFIRMED', paymentAttemptId: 'valid-secondary', note: 'Aplicar segundo pago' }, 'owner');
+    assert.equal((await fresh(r.id)).approvedPaymentId, 'valid-secondary');
+    assert.equal((await fresh(r.id)).status, 'CONFIRMED');
+    const partial = await db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } });
+    assert.equal(partial.financialStatus, 'PARTIAL_REFUND');
+    assert.equal(partial.reviewRequired, true);
   });
+  await t.test(
+    'PAY-001: worker retries a failed scan without duplicate confirmations',
+    async (t) => {
+      const r = await reservations.create(dto('08:00'));
+      await db.reservation.update({ where: { id: r.id }, data: { preferenceId: 'worker-test' } });
+      const worker = payments as unknown as { tick(): Promise<void>; running: boolean };
+      const previousToken = process.env.ACCESS_TOKEN;
+      process.env.ACCESS_TOKEN = 'mock-only';
+      t.after(() => {
+        if (previousToken === undefined) delete process.env.ACCESS_TOKEN;
+        else process.env.ACCESS_TOKEN = previousToken;
+      });
+      const logs = t.mock.method(console, 'error', () => {});
+      const originalScan = db.reservation.findMany;
+      let failScan = true;
+      db.reservation.findMany = new Proxy(originalScan, {
+        apply(target, thisArg, args) {
+          if (failScan) {
+            failScan = false;
+            throw new Error('database unavailable');
+          }
+          return Reflect.apply(target, thisArg, args);
+        },
+      });
+      t.after(() => {
+        db.reservation.findMany = originalScan;
+      });
+      t.mock.method(provider, 'search', async () => ['worker-payment']);
+      const get = t.mock.method(provider, 'get', async () => payment('worker-payment', r.id));
+      await worker.tick();
+      assert.equal(worker.running, false);
+      assert.equal(logs.mock.callCount(), 1);
+      assert.equal((await fresh(r.id)).status, 'PENDING_PAYMENT');
+      get.mock.mockImplementationOnce(async () => {
+        throw new Error('timeout');
+      });
+      await worker.tick();
+      assert.equal((await fresh(r.id)).status, 'PENDING_PAYMENT');
+      assert.equal(await db.paymentAttempt.count({ where: { reservationId: r.id } }), 0);
+      await worker.tick();
+      assert.equal((await fresh(r.id)).status, 'CONFIRMED');
+      const notifications = await db.emailJob.count();
+      await worker.tick();
+      assert.equal((await fresh(r.id)).approvedPaymentId, 'worker-payment');
+      assert.equal(await db.paymentAttempt.count({ where: { reservationId: r.id } }), 1);
+      assert.equal(await db.emailJob.count(), notifications);
+    },
+  );
   for (const currency of ['CLP', 'USD'])
     await t.test(
       `importe/moneda inconsistente ${currency} retiene y permite resolución`,
@@ -109,7 +266,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         const time = currency === 'CLP' ? '09:00' : '10:00';
         const r = await reservations.create(dto(time));
         const amount = currency === 'CLP' ? 1.25 : 12000;
-      const p = payment(`bad-${currency}`, r.id, amount, currency);
+        const p = payment(`bad-${currency}`, r.id, amount, currency);
         await payments.apply(p);
         assert.equal((await fresh(r.id)).status, 'PAYMENT_REVIEW');
         assert.equal((await fresh(r.id)).approvedPaymentId, null);
@@ -173,7 +330,12 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       const next = await reservations.create(dto('13:00'));
       await payments.apply(payment('replacement-late', next.id));
       await payments.apply(payment('late-extra', r.id, 2));
-      await payments.apply({ ...p, status: 'refunded', updatedAt: new Date('2026-01-02') });
+      await payments.apply({
+        ...p,
+        status: 'refunded',
+        refundedAmount: 12000,
+        updatedAt: new Date('2026-01-02'),
+      });
       assert.equal((await fresh(r.id)).status, 'CANCELLED');
       assert.equal((await fresh(next.id)).status, 'CONFIRMED');
       assert.equal(
@@ -289,7 +451,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
     );
     assert.equal(
       await db.paymentAttempt.count({ where: { reservationId: r.id, reviewRequired: true } }),
-      0,
+      1,
     );
   });
   await t.test(
@@ -309,6 +471,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       await payments.apply({
         ...payment('secondary-b', r.id),
         status: 'refunded',
+        refundedAmount: 12000,
         updatedAt: new Date('2026-01-02'),
       });
 
@@ -331,6 +494,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         await payments.apply({
           ...payment('secondary-b', r.id),
           status: 'refunded',
+          refundedAmount: 12000,
           updatedAt: new Date('2026-01-02'),
         }),
         { duplicate: true },
@@ -339,9 +503,10 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         await payments.apply({
           ...payment('secondary-b', r.id),
           status: 'approved',
+          refundedAmount: 0,
           updatedAt: new Date('2026-01-01'),
         }),
-        { duplicate: true },
+        { ignored: true },
       );
       assert.equal(
         await db.auditEvent.count({ where: { reservationId: r.id, action: 'REFUND_RECORDED' } }),
@@ -360,7 +525,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       assert.equal(
         (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'secondary-c' } }))
           .reviewRequired,
-        false,
+        true,
       );
       assert.equal(
         await db.auditEvent.count({
@@ -369,18 +534,18 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         1,
       );
 
-      // Si la reserva estaba en PAYMENT_REVIEW por pagos duplicados, solo vuelve a CONFIRMED
-      // cuando no quedan otras incidencias pendientes.
+      // Los duplicados conservan su seguimiento financiero sin degradar la reserva confirmada.
       const r2 = await reservations.create(dto('20:30'));
       await payments.apply(payment('primary-a2', r2.id));
       await payments.apply(payment('dup-d', r2.id));
       await payments.apply(payment('dup-e', r2.id, 5000));
-      assert.equal((await fresh(r2.id)).status, 'PAYMENT_REVIEW');
-      assert.equal((await fresh(r2.id)).reviewHoldsSlot, true);
+      assert.equal((await fresh(r2.id)).status, 'CONFIRMED');
+      assert.equal((await fresh(r2.id)).reviewHoldsSlot, false);
 
       await payments.apply({
         ...payment('dup-d', r2.id),
         status: 'refunded',
+        refundedAmount: 12000,
         updatedAt: new Date('2026-01-02'),
       });
       assert.equal(
@@ -391,12 +556,13 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'dup-e' } })).reviewRequired,
         true,
       );
-      assert.equal((await fresh(r2.id)).status, 'PAYMENT_REVIEW');
+      assert.equal((await fresh(r2.id)).status, 'CONFIRMED');
       assert.equal(await free('20:30'), false);
 
       await payments.apply({
         ...payment('dup-e', r2.id, 5000),
         status: 'refunded',
+        refundedAmount: 5000,
         updatedAt: new Date('2026-01-03'),
       });
       assert.equal(
@@ -422,6 +588,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       await payments.apply({
         ...payment('main-refund', rRefund.id),
         status: 'refunded',
+        refundedAmount: 12000,
         updatedAt: new Date('2026-01-02'),
       });
       assert.equal((await fresh(rRefund.id)).status, 'PAYMENT_REVIEW');
@@ -430,7 +597,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       assert.equal(
         (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'main-refund' } }))
           .reviewRequired,
-        true,
+        false,
       );
       assert.equal(
         await db.auditEvent.count({
@@ -479,15 +646,17 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       });
       await payments.apply(payment('single-pending', rSingle.id));
       assert.equal((await fresh(rSingle.id)).status, 'PAYMENT_REVIEW');
-      await reservations.review(
-        rSingle.id,
-        {
-          status: 'CONFIRMED',
-          paymentAttemptId: 'single-single-invalid',
-          note: 'Pago inexistente',
-        },
-        'admin-1',
-      ).catch(() => {});
+      await reservations
+        .review(
+          rSingle.id,
+          {
+            status: 'CONFIRMED',
+            paymentAttemptId: 'single-single-invalid',
+            note: 'Pago inexistente',
+          },
+          'admin-1',
+        )
+        .catch(() => {});
       await assert.rejects(
         reservations.review(
           rSingle.id,
@@ -549,7 +718,9 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       await payments.apply(payment('multi-bad', rMulti.id, 7000));
       assert.equal((await fresh(rMulti.id)).status, 'CONFIRMED');
       assert.equal(
-        await db.paymentAttempt.count({ where: { reservationId: rMulti.id, reviewRequired: true } }),
+        await db.paymentAttempt.count({
+          where: { reservationId: rMulti.id, reviewRequired: true },
+        }),
         2,
       );
 
@@ -575,7 +746,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         ),
       );
 
-      // Resolución del pago A (multi-dup) sin modificar el pendiente del pago B (multi-bad).
+      // La nota no resuelve A: solo la evidencia posterior lo cierra sin modificar B.
       await reservations.review(
         rMulti.id,
         {
@@ -585,6 +756,16 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         },
         'admin-owner',
       );
+      assert.equal(
+        (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'multi-dup' } })).reviewRequired,
+        true,
+      );
+      await payments.apply({
+        ...payment('multi-dup', rMulti.id, 12000),
+        status: 'refunded',
+        refundedAmount: 12000,
+        updatedAt: new Date('2026-02-01'),
+      });
       assert.equal(
         (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'multi-dup' } })).reviewRequired,
         false,
@@ -601,7 +782,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       assert.ok(itemAfterFirst);
       assert.deepEqual(itemAfterFirst.payments, [{ id: 'multi-bad' }]);
 
-      // Resolución del pago B (multi-bad) después del pago A.
+      // La nota de B tampoco lo cierra: después verificamos su devolución por separado.
       await reservations.review(
         rMulti.id,
         {
@@ -611,6 +792,16 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
         },
         'admin-owner',
       );
+      assert.equal(
+        (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'multi-bad' } })).reviewRequired,
+        true,
+      );
+      await payments.apply({
+        ...payment('multi-bad', rMulti.id, 7000),
+        status: 'refunded',
+        refundedAmount: 7000,
+        updatedAt: new Date('2026-02-01'),
+      });
       assert.equal(
         (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'multi-bad' } })).reviewRequired,
         false,
@@ -661,6 +852,16 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       );
       assert.equal(
         (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'canc-a' } })).reviewRequired,
+        true,
+      );
+      await payments.apply({
+        ...payment('canc-a', rCancelled.id, 12000),
+        status: 'refunded',
+        refundedAmount: 12000,
+        updatedAt: new Date('2026-02-01'),
+      });
+      assert.equal(
+        (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'canc-a' } })).reviewRequired,
         false,
       );
       assert.equal(
@@ -677,6 +878,16 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       );
       assert.equal(
         (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'canc-b' } })).reviewRequired,
+        true,
+      );
+      await payments.apply({
+        ...payment('canc-b', rCancelled.id, 12000),
+        status: 'refunded',
+        refundedAmount: 12000,
+        updatedAt: new Date('2026-02-01'),
+      });
+      assert.equal(
+        (await db.paymentAttempt.findUniqueOrThrow({ where: { id: 'canc-b' } })).reviewRequired,
         false,
       );
       assert.equal((await fresh(rCancelled.id)).status, 'CANCELLED');
@@ -689,12 +900,17 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       await payments.apply({
         ...payment('prom-a', rPromote.id),
         status: 'refunded',
+        refundedAmount: 12000,
         updatedAt: new Date('2026-01-02'),
       });
       assert.equal((await fresh(rPromote.id)).status, 'PAYMENT_REVIEW');
       await reservations.review(
         rPromote.id,
-        { status: 'CONFIRMED', paymentAttemptId: 'prom-b', note: 'Confirmado con segundo pago aprobado' },
+        {
+          status: 'CONFIRMED',
+          paymentAttemptId: 'prom-b',
+          note: 'Confirmado con segundo pago aprobado',
+        },
         'admin-owner',
       );
       assert.equal((await fresh(rPromote.id)).status, 'CONFIRMED');
