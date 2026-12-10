@@ -114,6 +114,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
   }
   onModuleDestroy() {
     if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
   }
   async checkout(id: string, token: string) {
     await this.reservations.owned(id, token);
@@ -423,9 +424,17 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
               where: { id: r.id },
               data: { updatedAt: new Date() },
             })
-            .catch(() => {});
+            .catch(() => {
+              console.error(
+                JSON.stringify({ event: 'reconciliation_update_failed', reservationId: r.id }),
+              );
+            });
         }
       }
+    } catch {
+      // The interval owns this promise: never let an infrastructure failure escape it.
+      // Do not log raw errors, which may contain database or provider credentials.
+      console.error(JSON.stringify({ event: 'reconciliation_worker_failed', stage: 'scan' }));
     } finally {
       this.running = false;
     }

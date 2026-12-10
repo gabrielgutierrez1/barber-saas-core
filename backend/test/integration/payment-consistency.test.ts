@@ -61,6 +61,47 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
     status: 'approved',
     updatedAt: new Date('2026-01-01'),
   });
+  await t.test('PAY-001: worker retries a failed scan without duplicate confirmations', async t => {
+    const r = await reservations.create(dto('08:00'));
+    await db.reservation.update({ where: { id: r.id }, data: { preferenceId: 'worker-test' } });
+    const worker = payments as unknown as { tick(): Promise<void>; running: boolean };
+    const previousToken = process.env.ACCESS_TOKEN;
+    process.env.ACCESS_TOKEN = 'mock-only';
+    t.after(() => {
+      if (previousToken === undefined) delete process.env.ACCESS_TOKEN;
+      else process.env.ACCESS_TOKEN = previousToken;
+    });
+    const logs = t.mock.method(console, 'error', () => {});
+    const originalScan = db.reservation.findMany;
+    let failScan = true;
+    db.reservation.findMany = new Proxy(originalScan, {
+      apply(target, thisArg, args) {
+        if (failScan) {
+          failScan = false;
+          throw new Error('database unavailable');
+        }
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
+    t.after(() => { db.reservation.findMany = originalScan; });
+    t.mock.method(provider, 'search', async () => ['worker-payment']);
+    const get = t.mock.method(provider, 'get', async () => payment('worker-payment', r.id));
+    await worker.tick();
+    assert.equal(worker.running, false);
+    assert.equal(logs.mock.callCount(), 1);
+    assert.equal((await fresh(r.id)).status, 'PENDING_PAYMENT');
+    get.mock.mockImplementationOnce(async () => { throw new Error('timeout'); });
+    await worker.tick();
+    assert.equal((await fresh(r.id)).status, 'PENDING_PAYMENT');
+    assert.equal(await db.paymentAttempt.count({ where: { reservationId: r.id } }), 0);
+    await worker.tick();
+    assert.equal((await fresh(r.id)).status, 'CONFIRMED');
+    const notifications = await db.emailJob.count();
+    await worker.tick();
+    assert.equal((await fresh(r.id)).approvedPaymentId, 'worker-payment');
+    assert.equal(await db.paymentAttempt.count({ where: { reservationId: r.id } }), 1);
+    assert.equal(await db.emailJob.count(), notifications);
+  });
   for (const currency of ['CLP', 'USD'])
     await t.test(
       `importe/moneda inconsistente ${currency} retiene y permite resolución`,
