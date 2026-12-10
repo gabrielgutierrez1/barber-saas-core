@@ -1,4 +1,5 @@
 'use client';
+import { financialLabel } from '../../lib/payment-finance';
 import { FormEvent, ReactNode, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { DateTime } from 'luxon';
@@ -26,6 +27,7 @@ type Reservation = {
   status: string;
   priceSnapshot: number;
   reviewHoldsSlot?: boolean;
+  approvedPaymentId?: string | null;
   payments?: { id: string }[];
   serviceName: string;
   professionalId?: string;
@@ -70,6 +72,8 @@ type Payment = {
   amount: number;
   currency: string;
   reviewRequired?: boolean;
+  financialStatus: string;
+  refundedAmount: number | null;
   providerUpdatedAt: string | null;
   reservation: Reservation & { service: { id: string; name: string } };
 };
@@ -791,7 +795,7 @@ export default function Admin() {
                               void run(() => save(`/api/admin/reservations/${r.id}/reconcile`, {}))
                             }
                           >
-                            Comprobar pagos
+                            Verificar en Mercado Pago
                           </button>
                           <button
                             className="btn-outline"
@@ -892,7 +896,8 @@ export default function Admin() {
                     {(r.status === 'PAYMENT_REVIEW' || (r.payments && r.payments.length > 0)) &&
                       role === 'OWNER' && (
                         <details className="mt-4">
-                          <summary>Resolver revisión</summary>
+                          <summary>Decidir estado de la reserva</summary>
+                          <p>Esta decisión no verifica devoluciones. Devuelve el dinero en Mercado Pago y consulta su estado.</p>
                           <Form
                             disabled={busy}
                             onSubmit={(f) => {
@@ -921,13 +926,13 @@ export default function Admin() {
                               defaultValue={r.status === 'CANCELLED' ? 'CANCELLED' : 'CONFIRMED'}
                             >
                               {r.status !== 'CANCELLED' && (
-                                <option value="CONFIRMED">Confirmar horario y pago</option>
+                                <option value="CONFIRMED">Confirmar reserva con pago válido</option>
                               )}
                               <option value="CANCELLED">Cancelar reserva</option>
                             </select>
                             <Field
                               name="note"
-                              label="Motivo y gestión de devolución, si corresponde"
+                              label="Nota administrativa (no acredita devolución)"
                             />
                             <button className="btn-dark">Guardar decisión</button>
                           </Form>
@@ -961,8 +966,9 @@ export default function Admin() {
                   <h2 className="serif text-2xl">Historial de pagos y acciones</h2>
                   {details.payments.map((p) => (
                     <p key={p.id}>
-                      Pago {p.id}: {p.status} · {money(p.amount)}
-                      {p.reviewRequired ? ' · Revisión pendiente' : ''}
+                      Pago {p.id}: {p.status} · {Number(p.amount).toLocaleString('es-CL')} {p.currency}
+                      {' · '}{financialLabel(p)}
+                      {p.refundedAmount != null && <> · Devuelto: {p.refundedAmount} {p.currency}{['REFUND_REQUIRED', 'PARTIAL_REFUND'].includes(p.financialStatus) ? <> · Pendiente: {Math.max(0, Number(p.amount) - Number(p.refundedAmount))} {p.currency}</> : null}</>}
                     </p>
                   ))}
                   {details.audit.map((a) => (
@@ -1340,11 +1346,14 @@ export default function Admin() {
                             <p className="text-sm text-[#77796f]">{fmtDT(p.reservation.startsAt)}</p>
                           </div>
                           <div className="text-right">
-                            <p className="font-bold">{money(p.amount)}</p>
+                            <p className="font-bold">{Number(p.amount).toLocaleString('es-CL')} {p.currency}</p>
                             <p className="text-sm">
-                              {p.status}
-                              {p.reviewRequired ? ' · Revisión pendiente' : ''}
+                              Reserva: {p.reservation.status === 'CONFIRMED' ? 'Confirmada' : p.reservation.status === 'CANCELLED' ? 'Cancelada' : p.reservation.status} · Pago: {p.status}
+                              {p.reservation.approvedPaymentId && p.reservation.approvedPaymentId !== p.id && ['approved', 'refunded'].includes(p.status) ? ' · Pago duplicado/secundario' : ''}
+                              {' · '}{financialLabel(p)}
+                      {p.refundedAmount != null && <> · Devuelto: {p.refundedAmount} {p.currency}{['REFUND_REQUIRED', 'PARTIAL_REFUND'].includes(p.financialStatus) ? <> · Pendiente: {Math.max(0, Number(p.amount) - Number(p.refundedAmount))} {p.currency}</> : null}</>}
                             </p>
+                            <button className="btn-outline" disabled={busy} onClick={() => void run(async () => { await save(`/api/admin/reservations/${p.reservation.id}/reconcile`, {}); await loadPayments(); })}>Verificar en Mercado Pago</button>
                             {p.providerUpdatedAt && <p className="text-xs text-[#898b82]">{fmtDT(p.providerUpdatedAt)}</p>}
                           </div>
                         </div>

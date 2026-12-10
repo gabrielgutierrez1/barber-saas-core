@@ -255,7 +255,9 @@ export class ReservationsService {
       )
         throw new ConflictException('No es posible cancelar una cita pasada o próxima a iniciar');
       await tx.reservation.update({ where: { id }, data: { status: 'CANCELLED', reviewHoldsSlot: false } });
+      const financialBefore = await tx.paymentAttempt.findMany({ where: { reservationId: id } });
       const paid = await tx.paymentAttempt.updateMany({ where: { reservationId: id, status: 'approved' }, data: { reviewRequired: true } });
+      await tx.paymentAttempt.updateMany({ where: { reservationId: id, financialStatus: 'APPLIED' }, data: { financialStatus: 'REFUND_REQUIRED', reviewRequired: true } });
       await tx.emailJob.deleteMany({
         where: { key: { startsWith: `reminder:${id}:` }, sentAt: null },
       });
@@ -264,9 +266,11 @@ export class ReservationsService {
           actorId: actor,
           action: 'CANCEL',
           reservationId: id,
-          note: paid.count > 0 || r.approvedPaymentId
-            ? 'Requiere revisar devolución en Mercado Pago'
-            : 'Sin pago aprobado registrado',
+          note: JSON.stringify({ before: r.status, after: 'CANCELLED',
+            payments: financialBefore.map(p => ({ paymentId: p.id, before: p.financialStatus,
+              after: p.financialStatus === 'APPLIED' ? 'REFUND_REQUIRED' : p.financialStatus,
+              refundedAmount: p.refundedAmount, verifiedAt: p.verifiedAt })),
+            message: paid.count > 0 || r.approvedPaymentId ? 'Requiere revisar devolución en Mercado Pago' : 'Sin pago aprobado registrado' }),
         },
       });
       if (r.status !== 'PENDING_PAYMENT' || paid.count > 0 || r.approvedPaymentId)
@@ -330,8 +334,6 @@ export class ReservationsService {
         target = await tx.paymentAttempt.findUnique({ where: { id: dto.paymentAttemptId } });
         if (!target || target.reservationId !== id)
           throw new ConflictException('El pago no pertenece a esta reserva');
-        if (r.status === 'CONFIRMED' && !target.reviewRequired)
-          throw new ConflictException('El pago indicado no requiere revisión');
       } else if (pending.length > 1) {
         throw new ConflictException('Especifica el pago a revisar');
       } else if (pending.length === 1) {
@@ -345,7 +347,7 @@ export class ReservationsService {
           target &&
           target.status === 'approved' &&
           Number(target.amount) === r.priceSnapshot &&
-          target.currency === 'CLP'
+          target.currency === 'CLP' && target.verifiedAt && target.refundedAmount !== null && Number(target.refundedAmount) === 0
             ? target
             : r.approvedPaymentId
               ? await tx.paymentAttempt.findFirst({
@@ -355,6 +357,8 @@ export class ReservationsService {
                     status: 'approved',
                     amount: r.priceSnapshot,
                     currency: 'CLP',
+                    refundedAmount: 0,
+                    verifiedAt: { not: null },
                   },
                 })
               : null;
@@ -370,6 +374,8 @@ export class ReservationsService {
                   status: 'approved',
                   amount: r.priceSnapshot,
                   currency: 'CLP',
+                  refundedAmount: 0,
+                  verifiedAt: { not: null },
                 },
               })
             : null;
@@ -385,26 +391,26 @@ export class ReservationsService {
           where: {
             reservationId: id,
             status: 'approved',
-            ...(target ? { id: { not: target.id } } : {}),
           },
           data: { reviewRequired: true },
         });
       }
-      if (target) {
-        await tx.paymentAttempt.update({
-          where: { id: target.id },
-          data: { reviewRequired: false },
-        });
+      if (dto.status === 'CANCELLED') {
+        await tx.paymentAttempt.updateMany({ where: { reservationId: id, financialStatus: 'APPLIED' },
+          data: { financialStatus: 'REFUND_REQUIRED', reviewRequired: true } });
+      } else if (approvedPaymentId) {
+        await tx.paymentAttempt.update({ where: { id: approvedPaymentId },
+          data: { financialStatus: 'APPLIED', reviewRequired: false } });
       }
-      await tx.auditEvent.create({
-        data: {
-          actorId: actor,
-          action: `REVIEW_${dto.status}`,
-          reservationId: id,
-          note: target ? `Pago ${target.id}: ${dto.note}` : dto.note,
-        },
-      });
-      await notifyReservation(tx, r, `Revisión resuelta: ${dto.status}`);
+      const after = target ? await tx.paymentAttempt.findUniqueOrThrow({ where: { id: target.id } }) : null;
+      const audit = { actorId: actor, action: `REVIEW_${dto.status}`, reservationId: id,
+        note: JSON.stringify({ paymentId: target?.id, note: dto.note,
+          reservationBefore: r.status, reservationAfter: dto.status,
+          financialBefore: target?.financialStatus, financialAfter: after?.financialStatus,
+          refundedAmount: after?.refundedAmount, verifiedAt: after?.verifiedAt }) };
+      if (!(await tx.auditEvent.findFirst({ where: audit })))
+        await tx.auditEvent.create({ data: audit });
+      await notifyReservation(tx, r, `Decisión sobre reserva: ${dto.status}. Las devoluciones requieren verificación en Mercado Pago`);
       return { ok: true };
     });
   }

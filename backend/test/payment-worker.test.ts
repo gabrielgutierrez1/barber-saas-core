@@ -22,6 +22,7 @@ function fixture(t: TestContext) {
   });
   const rows = [{ id: 'reservation-a' }, { id: 'reservation-b' }];
   const db = {
+    paymentAttempt: { findMany: t.mock.fn(async () => []) },
     reservation: {
       findMany: t.mock.fn(async () => rows),
       findUnique: t.mock.fn(async ({ where }: { where: { id: string } }) => ({ id: where.id })),
@@ -30,7 +31,7 @@ function fixture(t: TestContext) {
   };
   const provider = {
     search: t.mock.fn(async (id: string) => [id]),
-    get: t.mock.fn(async (id: string) => ({ id, status: 'approved' })),
+    get: t.mock.fn(async (id: string) => ({ id, externalReference: id, status: 'approved' })),
   };
   const service = new PaymentsService(db as any, {} as any, provider as any);
   const apply = t.mock.method(service, 'apply', async () => ({ received: true }));

@@ -167,7 +167,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     await payments.apply({
       id: '101',
       externalReference: first.id,
-      status: 'approved',
+      status: 'approved', refundedAmount: 0,
       amount,
       currency: 'CLP',
       updatedAt: new Date('2026-01-02'),
@@ -180,7 +180,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     await payments.apply({
       id: '101',
       externalReference: first.id,
-      status: 'approved',
+      status: 'approved', refundedAmount: 0,
       amount,
       currency: 'CLP',
       updatedAt: new Date('2026-01-02'),
@@ -198,6 +198,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
       id: '101',
       externalReference: first.id,
       status: 'refunded',
+      refundedAmount: amount,
       amount,
       currency: 'CLP',
       updatedAt: new Date('2026-01-03'),
@@ -205,7 +206,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     await payments.apply({
       id: '101',
       externalReference: first.id,
-      status: 'approved',
+      status: 'approved', refundedAmount: 0,
       amount,
       currency: 'CLP',
       updatedAt: new Date('2026-01-02'),
@@ -255,7 +256,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     await payments.apply({
       id: '102',
       externalReference: r.id,
-      status: 'approved',
+      status: 'approved', refundedAmount: 0,
       amount: r.priceSnapshot,
       currency: 'CLP',
       updatedAt: new Date(),
@@ -291,7 +292,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     const bad = {
       id: 'bad-amount',
       externalReference: first.id,
-      status: 'approved',
+      status: 'approved', refundedAmount: 0,
       amount: 1,
       currency: 'CLP',
       updatedAt: new Date(),
@@ -325,7 +326,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
       'ok-1': {
         id: 'ok-1',
         externalReference: id,
-        status: 'approved',
+        status: 'approved', refundedAmount: 0,
         amount: 12000,
         currency: 'CLP',
         updatedAt: new Date('2026-02-02'),
@@ -341,19 +342,19 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     assert.equal(r.status, 'CONFIRMED');
     assert.equal(r.approvedPaymentId, 'ok-1');
   });
-  await t.test('pago duplicado pasa a revisión sin liberar el horario', async () => {
+  await t.test('pago duplicado queda pendiente sin degradar la reserva confirmada', async () => {
     const r = await db.reservation.findFirstOrThrow({ where: { approvedPaymentId: 'ok-1' } });
     await payments.apply({
       id: 'dup-1',
       externalReference: r.id,
-      status: 'approved',
+      status: 'approved', refundedAmount: 0,
       amount: 12000,
       currency: 'CLP',
       updatedAt: new Date('2026-02-03'),
     });
     assert.equal(
       (await db.reservation.findUniqueOrThrow({ where: { id: r.id } })).status,
-      'PAYMENT_REVIEW',
+      'CONFIRMED',
     );
     const slots = await request(
       `/api/public/availability?serviceId=${s1.id}&professionalId=${staff.id}&date=${date}`,
@@ -369,7 +370,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
     await payments.apply({
       id: 'cancel-1',
       externalReference: id,
-      status: 'approved',
+      status: 'approved', refundedAmount: 0,
       amount: 12000,
       currency: 'CLP',
       updatedAt: new Date('2026-03-01'),
@@ -379,6 +380,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
       id: 'cancel-1',
       externalReference: id,
       status: 'refunded',
+      refundedAmount: 12000,
       amount: 12000,
       currency: 'CLP',
       updatedAt: new Date('2026-03-02'),
@@ -430,6 +432,11 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
       ).status,
       403,
     );
+    for (const action of ['reconcile', 'review']) {
+      const body = action === 'review' ? { status: 'CANCELLED', note: 'Intento' } : {};
+      assert.equal((await request(`/api/admin/reservations/${first.id}/${action}`, body, login.data.accessToken)).status, 403);
+      assert.equal((await request(`/api/admin/reservations/${first.id}/${action}`, body)).status, 401);
+    }
   });
   await t.test('recuperación utiliza token de un solo uso', async () => {
     await request('/api/auth/forgot-password', { email: 'staff@example.com' });
@@ -480,7 +487,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
       await payments.apply({
         id: 'lifecycle-1',
         externalReference: createdConfirmed.data.id,
-        status: 'approved',
+        status: 'approved', refundedAmount: 0,
         amount: 12000,
         currency: 'CLP',
         updatedAt: new Date('2026-04-01'),
@@ -638,7 +645,7 @@ test('BUG-001: identidad inmutable de la solicitud', { timeout: 90_000 }, async 
   assert.equal((await post(original)).data.id, id);
   await payments.checkout(id, original.bookingToken);
   assert.equal(checkoutCalls, 1);
-  await payments.apply({ id: 'idempotency-payment', externalReference: id, status: 'approved',
+  await payments.apply({ id: 'idempotency-payment', externalReference: id, status: 'approved', refundedAmount: 0,
     amount: 12000, currency: 'CLP', updatedAt: new Date() });
   const move = { professionalId: professionals[1].id,
     date: DateTime.utc().plus({ days: 3 }).toISODate()!, time: '15:00' };

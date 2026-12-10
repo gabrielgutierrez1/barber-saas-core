@@ -10,7 +10,7 @@ import { Database, lock } from '../../common/database';
 import { busyWhere, effectiveStatus } from '../../common/time';
 import { AdminGuard, AdminRequest, AuthModule, hashToken, OwnerGuard } from '../auth/auth';
 import { AgendaDto, ContentDto, CustomerQueryDto, NotificationSearchDto, PaymentSearchDto, ProfileDto, RecoverBookingDto } from './dtos';
-const reservationSelect = { id: true, customerName: true, customerEmail: true, customerPhone: true, serviceName: true, serviceId: true, professionalId: true, professional: { select: { name: true } }, startsAt: true, endsAt: true, status: true, expiresAt: true, priceSnapshot: true } satisfies Prisma.ReservationSelect;
+const reservationSelect = { id: true, approvedPaymentId: true, customerName: true, customerEmail: true, customerPhone: true, serviceName: true, serviceId: true, professionalId: true, professional: { select: { name: true } }, startsAt: true, endsAt: true, status: true, expiresAt: true, priceSnapshot: true } satisfies Prisma.ReservationSelect;
 const emptyContent = { address: '', about: '', cancellationPolicy: '', privacyPolicy: '', faqs: [], gallery: [] };
 const LOCAL_IMAGE = /^\/api\/public\/images\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.webp)$(?![\s\S])/;
 function localImage(url: unknown): string | undefined {
