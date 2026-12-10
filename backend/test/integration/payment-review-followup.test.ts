@@ -2,6 +2,8 @@ import 'reflect-metadata';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { Payment } from 'mercadopago';
+import { restoreEnvironment } from '../helpers/environment';
 import { testApp } from '../helpers/test-app';
 
 test('PAY-002 follow-up: dashboard, reconciliation and defensive evidence', async (t) => {
@@ -229,6 +231,70 @@ test('PAY-002 follow-up: dashboard, reconciliation and defensive evidence', asyn
         );
       }
       assert.equal(await db.auditEvent.count({ where: { reservationId: r.id } }), audits);
+    },
+  );
+  await t.test(
+    'same-version enrichment rejects a contradictory status without side effects',
+    async () => {
+      const r = await create();
+      const p = {
+        ...evidence('same-version', r.id),
+        status: 'refunded',
+        refundedAmount: undefined,
+      };
+      assert.deepEqual(await payments.apply(p), { insufficient: true });
+      const snapshot = async () => ({
+        payment: await db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } }),
+        reservation: await db.reservation.findUniqueOrThrow({ where: { id: r.id } }),
+        audit: await db.auditEvent.findMany({
+          where: { reservationId: r.id },
+          orderBy: { id: 'asc' },
+        }),
+        emails: await db.emailJob.findMany({ orderBy: { id: 'asc' } }),
+      });
+      const before = await snapshot();
+      assert.deepEqual(await payments.apply({ ...p, status: 'approved', refundedAmount: 0 }), {
+        insufficient: true,
+      });
+      assert.deepEqual(await snapshot(), before);
+      // The same version can still complete the original refund observation.
+      await payments.apply({ ...p, refundedAmount: 12000 });
+      assert.equal(
+        (await db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } })).financialStatus,
+        'REFUNDED',
+      );
+    },
+  );
+
+  await t.test(
+    'malformed SDK searches report failure and still query known payments',
+    async (t) => {
+      restoreEnvironment(t, ['ACCESS_TOKEN']);
+      process.env.ACCESS_TOKEN = 'mock-only-never-sent';
+      const r = await create();
+      const p = evidence('123456', r.id);
+      await payments.apply(p);
+      const before = await db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } });
+      const search = t.mock.method(Payment.prototype, 'search', async () => ({}) as any);
+      const get = t.mock.method(provider, 'get', async () => p);
+      for (const response of [{}, { results: null }, { results: [{ id: null }] }]) {
+        search.mock.mockImplementationOnce(async () => response as any);
+        assert.deepEqual(await payments.reconcile(r.id), {
+          checked: 1,
+          verified: 0,
+          duplicates: 1,
+          failed: 0,
+          ignored: 0,
+          insufficient: 0,
+          searchFailed: true,
+        });
+        assert.deepEqual(
+          await db.paymentAttempt.findUniqueOrThrow({ where: { id: p.id } }),
+          before,
+        );
+      }
+      assert.equal(get.mock.callCount(), 3);
+      assert.ok(get.mock.calls.every((call) => call.arguments[0] === p.id));
     },
   );
 });

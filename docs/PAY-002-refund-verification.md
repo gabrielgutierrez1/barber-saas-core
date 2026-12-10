@@ -130,6 +130,30 @@ Resultados finales de esta revisión (2026-12-10), nuevamente con PostgreSQL 16 
 
 Los primeros intentos detectaron que los contenedores se habían detenido al reanudar la sesión y que faltaba el build de producción para el test de la ruta de retorno. Se reiniciaron solo los servicios descartables, se generó el build y se repitieron las suites; la tabla muestra esos resultados finales. No se eliminó ninguna prueba anterior.
 
+## Corrección focalizada final del PR #21 (2026-12-10)
+
+La excepción de enriquecimiento de una observación `UNVERIFIED` sin total devuelto exige ahora que coincida también el estado del proveedor. Para una misma versión, `refunded` sin total seguido de `approved` con total cero devuelve información insuficiente y conserva exactamente intento, reserva, auditoría y trabajos de correo. Completar el total con el mismo estado sigue permitido; se mantiene además la regresión anterior de enriquecimiento legítimo.
+
+`PaymentProvider.search()` exige un arreglo `results` e identificadores válidos (enteros positivos seguros o cadenas decimales positivas de hasta 30 dígitos). Ausencia de resultados, forma inválida o cualquier identidad inválida rechazan la respuesta completa; `[]` sigue siendo una búsqueda vacía legítima. Conciliación registra `searchFailed` y consulta de todos modos los intentos conocidos. Las pruebas simulan el SDK y comprueban tanto el adaptador como la conciliación con evidencia persistida.
+
+El historial administrativo guarda `reservationId` junto con pagos y auditoría y muestra «Reserva consultada» con esa referencia. Conciliar otra reserva conserva el historial abierto. La actualización funcional comprueba nuevamente la identidad al recibir la respuesta, por lo que una respuesta tardía no sustituye otro historial ni reabre un panel cerrado. Las pruebas de frontend cubren esa selección y la conexión con el panel.
+
+Validación final local sobre estas correcciones, con PostgreSQL 16 y Mailpit 1.27.4 descartables, sin credenciales reales ni operaciones externas de Mercado Pago:
+
+| Comando | Resultado |
+| --- | --- |
+| `npm run db:generate` | Correcto, sin nueva migración |
+| `npm run typecheck` | Correcto |
+| `npm test` | 26 pruebas aprobadas |
+| `npm run test:integration` | 61 pruebas aprobadas |
+| `npm run test:coverage` | 87 pruebas aprobadas; líneas 92,46 %, ramas 91,72 % |
+| `npm run build` | Backend y Next.js correctos |
+| `npm run test:frontend` | 18 pruebas aprobadas |
+| `git diff --check` | Correcto |
+| `node scripts/check-structure.mjs` | Correcto |
+
+Se conservan todas las pruebas anteriores. No se modifica PAY-005 ni MAIL-003, ni se agrega ninguna migración o cambio de arquitectura. Los resultados anteriores de este documento corresponden a sus respectivas revisiones.
+
 ## Límites y riesgos pendientes
 
 - No se inicia ninguna devolución ni se resuelve automáticamente un contracargo; requiere atención del propietario.

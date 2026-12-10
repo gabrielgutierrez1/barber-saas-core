@@ -147,7 +147,19 @@ export class PaymentProvider {
         criteria: 'desc',
       },
     });
-    return (result.results || []).map((p) => String(p.id));
+    if (!result || !Array.isArray(result.results))
+      throw new BadGatewayException('Respuesta de búsqueda de pagos inválida');
+    return result.results.map((p) => {
+      const id = p?.id;
+      if (
+        !(
+          (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) ||
+          (typeof id === 'string' && /^[1-9]\d{0,29}$/.test(id))
+        )
+      )
+        throw new BadGatewayException('Identificador de búsqueda de pagos inválido');
+      return String(id);
+    });
   }
 }
 @Injectable()
@@ -259,6 +271,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         prior.providerUpdatedAt.getTime() === p.updatedAt.getTime() &&
         !(
           prior.financialStatus === 'UNVERIFIED' &&
+          prior.status === p.status &&
           prior.refundedAmount === null &&
           p.refundedAmount !== undefined
         )

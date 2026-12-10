@@ -1,4 +1,5 @@
 'use client';
+import { refreshPaymentHistory, type PaymentHistory } from '../../lib/payment-history';
 import { reconciliationMessage, type ReconciliationResult } from '../../lib/payment-reconciliation';
 import { financialLabel } from '../../lib/payment-finance';
 import { FormEvent, ReactNode, useEffect, useState } from 'react';
@@ -218,7 +219,7 @@ export default function Admin() {
     [busy, setBusy] = useState(false),
     [tab, setTab] = useState('reservations'),
     [reset, setReset] = useState('');
-  const [details, setDetails] = useState<{ payments: any[]; audit: any[] } | null>(null);
+  const [details, setDetails] = useState<PaymentHistory | null>(null);
 
   // Reservation filters
   const [filterStatus, setFilterStatus] = useState('');
@@ -331,12 +332,12 @@ export default function Admin() {
     setNotice(reconciliationMessage(result));
     await reload();
     if (tab === 'payments') await loadPayments();
-    if (details) {
+    if (details?.reservationId === reservationId) {
       const [payments, audit] = await Promise.all([
         apiFetch<any[]>(`/api/admin/reservations/${reservationId}/payments`, { headers: headers() }),
         apiFetch<any[]>(`/api/admin/reservations/${reservationId}/audit`, { headers: headers() }),
       ]);
-      setDetails({ payments, audit });
+      setDetails((current) => refreshPaymentHistory(current, { reservationId, payments, audit }));
     }
   }
 
@@ -824,7 +825,7 @@ export default function Admin() {
                                   apiFetch<any[]>(`/api/admin/reservations/${r.id}/payments`, { headers: headers() }),
                                   apiFetch<any[]>(`/api/admin/reservations/${r.id}/audit`, { headers: headers() }),
                                 ]);
-                                setDetails({ payments, audit });
+                                setDetails({ reservationId: r.id, payments, audit });
                               })
                             }
                           >
@@ -982,6 +983,7 @@ export default function Admin() {
               {details && (
                 <aside className="surface p-6 mt-6">
                   <h2 className="serif text-2xl">Historial de pagos y acciones</h2>
+                  <p>Reserva consultada: {details.reservationId}</p>
                   {details.payments.map((p) => (
                     <p key={p.id}>
                       Pago {p.id}: {p.status} · {Number(p.amount).toLocaleString('es-CL')} {p.currency}

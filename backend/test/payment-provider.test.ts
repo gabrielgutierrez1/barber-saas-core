@@ -58,3 +58,29 @@ test('provider rejects missing mandatory fields instead of inventing pending sta
     searchFailed: false,
   });
 });
+
+test('search requires an array and valid payment identities, preserving a legitimate empty result', async (t) => {
+  restoreEnvironment(t, ['ACCESS_TOKEN']);
+  process.env.ACCESS_TOKEN = 'mock-only-never-sent';
+  const search = t.mock.method(Payment.prototype, 'search', async () => ({ results: [] }) as any);
+  const provider = new PaymentProvider();
+  assert.deepEqual(await provider.search('reservation'), []);
+  search.mock.mockImplementationOnce(
+    async () => ({ results: [{ id: 123 }, { id: '456' }] }) as any,
+  );
+  assert.deepEqual(await provider.search('reservation'), ['123', '456']);
+  for (const response of [
+    undefined,
+    null,
+    {},
+    { results: null },
+    { results: {} },
+    ...[undefined, null, '', 'abc', '0', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, {}, true].map(
+      (id) => ({ results: [{ id: 123 }, { id }] }),
+    ),
+    { results: [null] },
+  ]) {
+    search.mock.mockImplementationOnce(async () => response as any);
+    await assert.rejects(provider.search('reservation'), /búsqueda de pagos inv/);
+  }
+});
