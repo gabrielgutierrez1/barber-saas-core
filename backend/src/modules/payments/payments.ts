@@ -43,6 +43,50 @@ export interface ProviderPayment {
   updatedAt: Date;
   refundedAmount?: number;
 }
+const paymentStatuses = new Set([
+  'pending',
+  'approved',
+  'authorized',
+  'in_process',
+  'in_mediation',
+  'rejected',
+  'cancelled',
+  'refunded',
+  'charged_back',
+]);
+class IncompletePaymentEvidence extends BadGatewayException {
+  constructor() {
+    super('Información de pago insuficiente o contradictoria');
+  }
+}
+function validPaymentFields(p: ProviderPayment): boolean {
+  return Boolean(
+    p &&
+      typeof p.id === 'string' &&
+      p.id.trim() &&
+      typeof p.externalReference === 'string' &&
+      p.externalReference.trim() &&
+      paymentStatuses.has(p.status) &&
+      Number.isFinite(p.amount) &&
+      p.amount > 0 &&
+      typeof p.currency === 'string' &&
+      /^[A-Z]{3}$/.test(p.currency) &&
+      p.updatedAt instanceof Date &&
+      Number.isFinite(p.updatedAt.getTime()),
+  );
+}
+function incompleteRefundEvidence(p: ProviderPayment): boolean {
+  const amount = p.refundedAmount;
+  return (
+    (amount !== undefined && (!Number.isFinite(amount) || amount < 0 || amount > p.amount)) ||
+    (['approved', 'refunded'].includes(p.status) && amount === undefined) ||
+    (p.status === 'refunded' && amount !== p.amount) ||
+    (p.status === 'approved' && amount === p.amount) ||
+    (!['approved', 'refunded', 'charged_back'].includes(p.status) &&
+      amount !== undefined &&
+      amount > 0)
+  );
+}
 @Injectable()
 export class PaymentProvider {
   private client() {
@@ -80,16 +124,19 @@ export class PaymentProvider {
   }
   async get(id: string): Promise<ProviderPayment> {
     const p = await new Payment(this.client()).get({ id });
+    if (!p || p.id === undefined || p.id === null) throw new IncompletePaymentEvidence();
     if (String(p.id) !== id) throw new BadGatewayException('Identidad de pago inconsistente');
-    return {
+    const evidence: ProviderPayment = {
       id: String(p.id),
       externalReference: p.external_reference || '',
-      status: p.status || 'pending',
-      amount: Number(p.transaction_amount),
+      status: p.status!,
+      amount: p.transaction_amount!,
       refundedAmount: p.transaction_amount_refunded,
       currency: p.currency_id || '',
-      updatedAt: new Date(p.date_last_updated || p.date_created || ''),
+      updatedAt: new Date(p.date_last_updated || ''),
     };
+    if (!validPaymentFields(evidence)) throw new IncompletePaymentEvidence();
+    return evidence;
   }
   async search(reference: string) {
     const result = await new Payment(this.client()).search({
@@ -171,14 +218,11 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async apply(p: ProviderPayment, actor = 'provider') {
-    if (
-      !/^(?:[0-9a-f-]{36}:)?[0-9a-f-]{36}$/i.test(p.externalReference) ||
-      !Number.isFinite(p.updatedAt.getTime()) ||
-      !Number.isFinite(p.amount) ||
-      p.amount <= 0 ||
-      !/^[A-Z]{3}$/.test(p.currency)
-    )
-      return { ignored: true };
+    if (!validPaymentFields(p)) {
+      console.error(JSON.stringify({ event: 'payment_evidence_incomplete' }));
+      return { insufficient: true };
+    }
+    if (!/^(?:[0-9a-f-]{36}:)?[0-9a-f-]{36}$/i.test(p.externalReference)) return { ignored: true };
     return this.db.$transaction(async (tx) => {
       await lock(tx, 'agenda');
       const r = await tx.reservation.findUnique({
@@ -190,20 +234,18 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       const prior = await tx.paymentAttempt.findUnique({ where: { id: p.id } });
       if (prior && prior.reservationId !== r.id)
         throw new ConflictException('Pago asociado a otra reserva');
-      if (
-        prior &&
-        (prior.providerUpdatedAt > p.updatedAt ||
-          (prior.providerUpdatedAt.getTime() === p.updatedAt.getTime() &&
-            prior.verifiedAt &&
-            !(
-              prior.financialStatus === 'UNVERIFIED' &&
-              prior.refundedAmount === null &&
-              p.refundedAmount !== undefined
-            )))
-      )
-        return { duplicate: true };
       if (prior && (Number(prior.amount) !== p.amount || prior.currency !== p.currency))
         throw new ConflictException('Importe o moneda del pago cambió');
+      if ((prior || p.refundedAmount !== undefined) && incompleteRefundEvidence(p)) {
+        console.error(
+          JSON.stringify({
+            event: 'payment_evidence_incomplete',
+            reservationId: r.id,
+            paymentId: p.id,
+          }),
+        );
+        return { insufficient: true };
+      }
       // A chargeback is a separate incident, even if its snapshot omits or resets refund totals.
       const refunded =
         p.status === 'charged_back' &&
@@ -211,6 +253,33 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         (p.refundedAmount === undefined || p.refundedAmount < Number(prior.refundedAmount))
           ? Number(prior.refundedAmount)
           : p.refundedAmount;
+      if (prior && prior.providerUpdatedAt > p.updatedAt) return { ignored: true };
+      if (
+        prior?.verifiedAt &&
+        prior.providerUpdatedAt.getTime() === p.updatedAt.getTime() &&
+        !(
+          prior.financialStatus === 'UNVERIFIED' &&
+          prior.refundedAmount === null &&
+          p.refundedAmount !== undefined
+        )
+      ) {
+        if (
+          prior.status !== p.status ||
+          (prior.refundedAmount === null
+            ? refunded !== undefined
+            : Number(prior.refundedAmount) !== refunded)
+        )
+          return { insufficient: true };
+        return prior.financialStatus === 'UNVERIFIED' && ['approved', 'refunded'].includes(p.status)
+          ? { insufficient: true }
+          : { duplicate: true };
+      }
+      if (
+        prior &&
+        ['approved', 'refunded', 'charged_back'].includes(prior.status) &&
+        !['approved', 'refunded', 'charged_back', 'in_mediation'].includes(p.status)
+      )
+        return { insufficient: true };
       const sufficient =
         refunded !== undefined &&
         Number.isFinite(refunded) &&
@@ -281,7 +350,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         financialStatus !== 'APPLIED' &&
         financialStatus !== 'REFUNDED' &&
         (financialStatus !== 'UNVERIFIED' ||
-          ['approved', 'refunded'].includes(p.status) ||
+          ['approved', 'refunded', 'in_mediation'].includes(p.status) ||
           Boolean(prior?.reviewRequired));
       const financial = {
         financialStatus,
@@ -343,7 +412,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
             where: { id: r.id },
             data: { status: 'PAYMENT_REVIEW', reviewHoldsSlot: holds },
           });
-        return { review: true };
+        return financialStatus === 'UNVERIFIED' ? { insufficient: true } : { review: true };
       }
       if (
         mismatch &&
@@ -495,7 +564,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
           );
         }
       }
-      return { received: true };
+      return incompleteRefundEvidence(p) ? { insufficient: true } : { received: true };
     });
   }
   async reconcile(id: string, actor = 'provider') {
@@ -514,26 +583,54 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       console.error(JSON.stringify({ event: 'payment_search_failed', reservationId: id }));
     }
     const ids = [...new Set([...known.map((p) => p.id), ...searched])];
-    if (searchFailed && !ids.length)
-      throw new BadGatewayException('No se pudo consultar Mercado Pago');
     // One failing payment must not hide the others (e.g. a later approved retry).
-    let failed = 0;
+    let failed = 0,
+      verified = 0,
+      duplicates = 0,
+      ignored = 0,
+      insufficient = 0;
     for (const paymentId of ids) {
       try {
         const evidence = await this.provider.get(paymentId);
         if (evidence.id !== paymentId || evidence.externalReference !== (r.legacyReference || id))
           throw new ConflictException('Evidencia de otro pago o reserva');
-        await this.apply(evidence, actor);
-      } catch {
-        failed++;
+        const result = await this.apply(evidence, actor);
+        if ('insufficient' in result) {
+          insufficient++;
+          console.error(
+            JSON.stringify({ event: 'payment_evidence_incomplete', reservationId: id, paymentId }),
+          );
+        } else if ('ignored' in result) {
+          ignored++;
+          console.error(
+            JSON.stringify({ event: 'payment_evidence_ignored', reservationId: id, paymentId }),
+          );
+        } else if ('duplicate' in result) duplicates++;
+        else verified++;
+      } catch (error) {
+        if (error instanceof IncompletePaymentEvidence) insufficient++;
+        else failed++;
         console.error(
-          JSON.stringify({ event: 'payment_apply_failed', reservationId: id, paymentId }),
+          JSON.stringify({
+            event:
+              error instanceof IncompletePaymentEvidence
+                ? 'payment_evidence_incomplete'
+                : 'payment_apply_failed',
+            reservationId: id,
+            paymentId,
+          }),
         );
       }
     }
-    if (failed && failed === ids.length)
-      throw new BadGatewayException('No se pudo conciliar ningún pago');
-    return { checked: ids.length, failed, ...(searchFailed ? { searchFailed: true } : {}) };
+    return {
+      checked: ids.length,
+      verified,
+      duplicates,
+      failed,
+      ignored,
+      insufficient,
+      searchFailed,
+    };
   }
   private async tick() {
     if (this.running || !process.env.ACCESS_TOKEN) return;

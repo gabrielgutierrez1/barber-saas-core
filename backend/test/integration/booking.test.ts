@@ -337,7 +337,7 @@ test('instalación independiente: reservas, pagos y autenticación', { timeout: 
       if (!found[paymentId]) throw new Error('provider timeout');
       return found[paymentId];
     };
-    assert.deepEqual(await payments.reconcile(id), { checked: 3, failed: 1 });
+    assert.deepEqual(await payments.reconcile(id), { checked: 3, verified: 2, duplicates: 0, failed: 1, ignored: 0, insufficient: 0, searchFailed: false });
     const r = await db.reservation.findUniqueOrThrow({ where: { id } });
     assert.equal(r.status, 'CONFIRMED');
     assert.equal(r.approvedPaymentId, 'ok-1');

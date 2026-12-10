@@ -123,10 +123,11 @@ export class ExperienceController {
   @Get('dashboard') @UseGuards(OwnerGuard) async dashboard() {
     const salon = await this.db.salon.findUniqueOrThrow({ where: { id: 1 } });
     const start = DateTime.now().setZone(salon.timeZone).startOf('day'), end = start.plus({ days: 1 });
-    const [today, upcoming, review, payments, professionals, blocks] = await Promise.all([
+    const [today, upcoming, agendaReview, financialReview, payments, professionals, blocks] = await Promise.all([
       this.db.reservation.findMany({ where: { startsAt: { gte: start.toJSDate(), lt: end.toJSDate() }, ...busyWhere() }, select: reservationSelect }),
       this.db.reservation.findMany({ where: { startsAt: { gte: new Date() }, ...busyWhere() }, select: reservationSelect, take: 8, orderBy: { startsAt: 'asc' } }),
       this.db.reservation.count({ where: { status: 'PAYMENT_REVIEW' } }),
+      this.db.paymentAttempt.count({ where: { reviewRequired: true, financialStatus: { not: 'REFUNDED' } } }),
       this.db.paymentAttempt.aggregate({ where: { status: 'approved', currency: 'CLP', providerUpdatedAt: { gte: start.startOf('month').toJSDate() } }, _sum: { amount: true } }),
       this.db.professional.findMany({ where: { active: true } }),
       this.db.scheduleBlock.findMany({ where: { startsAt: { lt: end.toJSDate() }, endsAt: { gt: start.toJSDate() } } }),
@@ -142,7 +143,7 @@ export class ExperienceController {
         if (today.some(x => x.professionalId === p.id && x.startsAt < b && x.endsAt > a)) occupiedMinutes += 30;
       }
     }
-    return { todayCount: today.length, review, approvedGrossMonth: payments._sum.amount || 0, capacityMinutes, occupiedMinutes, upcoming, timeZone: salon.timeZone };
+    return { todayCount: today.length, agendaReview, financialReview, approvedGrossMonth: payments._sum.amount || 0, capacityMinutes, occupiedMinutes, upcoming, timeZone: salon.timeZone };
   }
   @Get('customers') @UseGuards(OwnerGuard) async customers(@Query() dto: CustomerQueryDto) {
     const where: Prisma.ReservationWhereInput = dto.q ? { OR: [{ customerName: { contains: dto.q, mode: 'insensitive' } }, { customerEmail: { contains: dto.q, mode: 'insensitive' } }, { customerPhone: { contains: dto.q } }] } : {};

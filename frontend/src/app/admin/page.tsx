@@ -1,4 +1,5 @@
 'use client';
+import { reconciliationMessage, type ReconciliationResult } from '../../lib/payment-reconciliation';
 import { financialLabel } from '../../lib/payment-finance';
 import { FormEvent, ReactNode, useEffect, useState } from 'react';
 import Link from 'next/link';
@@ -50,7 +51,8 @@ type AgendaEntry = {
 };
 type Dashboard = {
   todayCount: number;
-  review: number;
+  agendaReview: number;
+  financialReview: number;
   approvedGrossMonth: number;
   capacityMinutes: number;
   occupiedMinutes: number;
@@ -320,6 +322,22 @@ export default function Admin() {
     await apiFetch(path, { method, headers: headers(), body: JSON.stringify(body) });
     await reload();
     setNotice('Cambios guardados');
+  }
+
+  async function reconcilePayments(reservationId: string) {
+    const result = await apiFetch<ReconciliationResult>(`/api/admin/reservations/${reservationId}/reconcile`, {
+      method: 'POST', headers: headers(), body: JSON.stringify({}),
+    });
+    setNotice(reconciliationMessage(result));
+    await reload();
+    if (tab === 'payments') await loadPayments();
+    if (details) {
+      const [payments, audit] = await Promise.all([
+        apiFetch<any[]>(`/api/admin/reservations/${reservationId}/payments`, { headers: headers() }),
+        apiFetch<any[]>(`/api/admin/reservations/${reservationId}/audit`, { headers: headers() }),
+      ]);
+      setDetails({ payments, audit });
+    }
   }
 
   async function login(f: FormData) {
@@ -792,7 +810,7 @@ export default function Admin() {
                             className="btn-outline"
                             disabled={busy}
                             onClick={() =>
-                              void run(() => save(`/api/admin/reservations/${r.id}/reconcile`, {}))
+                              void run(() => reconcilePayments(r.id))
                             }
                           >
                             Verificar en Mercado Pago
@@ -1189,14 +1207,19 @@ export default function Admin() {
               </div>
               {dashboard ? (
                 <>
-                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+                  <div className="grid sm:grid-cols-2 xl:grid-cols-5 gap-4 mb-8">
                     <div className="surface p-6 text-center">
                       <p className="mini-label text-[#898b82] mb-2">CITAS HOY</p>
                       <p className="serif text-5xl">{dashboard.todayCount}</p>
                     </div>
                     <div className="surface p-6 text-center">
-                      <p className="mini-label text-[#898b82] mb-2">EN REVISIÓN</p>
-                      <p className="serif text-5xl text-[#c67a4d]">{dashboard.review}</p>
+                      <p className="mini-label text-[#898b82] mb-2">REVISIONES DE AGENDA</p>
+                      <p className="serif text-5xl text-[#c67a4d]">{dashboard.agendaReview}</p>
+                    </div>
+                    <div className="surface p-6 text-center">
+                      <p className="mini-label text-[#898b82] mb-2">INCIDENTES FINANCIEROS PENDIENTES</p>
+                      <p className="serif text-5xl text-[#c67a4d]">{dashboard.financialReview}</p>
+                      <p className="text-sm">Intentos de pago que requieren atención, incluso con reserva confirmada o cancelada.</p>
                     </div>
                     <div className="surface p-6 text-center">
                       <p className="mini-label text-[#898b82] mb-2">INGRESOS MES</p>
@@ -1353,7 +1376,7 @@ export default function Admin() {
                               {' · '}{financialLabel(p)}
                       {p.refundedAmount != null && <> · Devuelto: {p.refundedAmount} {p.currency}{['REFUND_REQUIRED', 'PARTIAL_REFUND'].includes(p.financialStatus) ? <> · Pendiente: {Math.max(0, Number(p.amount) - Number(p.refundedAmount))} {p.currency}</> : null}</>}
                             </p>
-                            <button className="btn-outline" disabled={busy} onClick={() => void run(async () => { await save(`/api/admin/reservations/${p.reservation.id}/reconcile`, {}); await loadPayments(); })}>Verificar en Mercado Pago</button>
+                            <button className="btn-outline" disabled={busy} onClick={() => void run(() => reconcilePayments(p.reservation.id))}>Verificar en Mercado Pago</button>
                             {p.providerUpdatedAt && <p className="text-xs text-[#898b82]">{fmtDT(p.providerUpdatedAt)}</p>}
                           </div>
                         </div>

@@ -79,7 +79,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
       get.mock.mockImplementationOnce(async () => {
         throw new Error('timeout');
       });
-      await assert.rejects(payments.reconcile(r.id));
+      assert.equal((await payments.reconcile(r.id)).failed, 1);
       assert.equal((await row()).financialStatus, 'REFUND_REQUIRED');
       for (const evidence of [
         { ...p, id: 'another-payment' },
@@ -93,7 +93,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
           refundedAmount: 12000,
           updatedAt: new Date('2026-02-01'),
         }));
-        await assert.rejects(payments.reconcile(r.id));
+        assert.equal((await payments.reconcile(r.id)).failed, 1);
         assert.equal((await row()).financialStatus, 'REFUND_REQUIRED');
       }
       get.mock.mockImplementationOnce(async () => ({
@@ -506,7 +506,7 @@ test('consistencia transaccional de pagos y reservas', { timeout: 90000 }, async
           refundedAmount: 0,
           updatedAt: new Date('2026-01-01'),
         }),
-        { duplicate: true },
+        { ignored: true },
       );
       assert.equal(
         await db.auditEvent.count({ where: { reservationId: r.id, action: 'REFUND_RECORDED' } }),

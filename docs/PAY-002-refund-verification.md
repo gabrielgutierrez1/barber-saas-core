@@ -42,9 +42,9 @@ Las acciones `review`, `reconcile`, historial financiero y auditoría conservan 
 
 Un duplicado conserva el pago principal y la reserva confirmada. Su devolución no cancela la reserva ni borra otros pendientes. Un reembolso parcial/completo o contracargo del pago principal coloca la reserva en revisión de agenda; se puede cancelarla o elegir otro pago íntegro válido, sin ocultar el incidente anterior.
 
-La consulta externa ocurre antes de abrir la transacción de agenda. La actualización y las decisiones administrativas comparten el bloqueo transaccional `agenda`. `providerUpdatedAt` rechaza respuestas antiguas; los importes acumulados no pueden retroceder. Una repetición idéntica no duplica eventos ni notificaciones. Se permite enriquecer una observación incompleta con la misma fecha del proveedor y verificar registros históricos sin `verifiedAt`.
+La consulta externa ocurre antes de abrir la transacción de agenda. La actualización y las decisiones administrativas comparten el bloqueo transaccional `agenda`. `providerUpdatedAt` ignora respuestas antiguas (sin contarlas como verificaciones); los importes acumulados no pueden retroceder. Una repetición idéntica no duplica eventos ni notificaciones. Se permite enriquecer una observación incompleta con la misma fecha del proveedor y verificar registros históricos sin `verifiedAt`.
 
-Los fallos de búsqueda/consulta se registran sin errores crudos, tokens ni datos bancarios. Un fallo de búsqueda no impide consultar pagos ya conocidos. Si fallan todas las consultas, se informa error y se preserva la evidencia anterior. Las respuestas parciales incluyen el número de fallos; `searchFailed` señala una búsqueda fallida aunque se hayan podido consultar intentos conocidos.
+Los fallos de búsqueda/consulta se registran sin errores crudos, tokens ni datos bancarios. Un fallo de búsqueda no impide consultar pagos ya conocidos. La conciliación siempre devuelve un desglose de sus consultas, incluso si todas fallan; los errores de consulta conservan la evidencia anterior. `searchFailed` señala una búsqueda fallida aunque se hayan podido consultar intentos conocidos. Errores ajenos al lote, como una reserva inexistente, mantienen su respuesta HTTP de error.
 
 ## Auditoría y notificaciones
 
@@ -66,7 +66,7 @@ La prueba de migración reconstruye la tabla anterior dentro de un esquema Postg
 
 Pruebas ejecutadas con PostgreSQL 16 y Mailpit 1.27.4 dedicados, esquemas aleatorios y proveedor simulado. Sin credenciales ni transacciones reales de Mercado Pago.
 
-Resultados locales finales (2026-12-10):
+Resultados locales de la implementación inicial (2026-12-10; la revisión posterior se detalla abajo):
 
 | Comando | Resultado |
 | --- | --- |
@@ -83,6 +83,52 @@ Resultados locales finales (2026-12-10):
 Los intentos iniciales dentro del sandbox no pudieron completar el runner/conexiones locales; los resultados de esta tabla corresponden a las ejecuciones posteriores autorizadas contra los contenedores aislados. GitHub Actions se comprueba en el PR para el commit publicado.
 
 Se conservan las pruebas de agenda, permisos, idempotencia BUG-001 y recuperación PAY-001. Se actualizan expectativas que antes permitían cerrar un duplicado con una nota: ahora la nota mantiene el pendiente y el test aporta después evidencia del proveedor. Los fixtures de PAY-001 incluyen la consulta de intentos conocidos y la referencia del pago, manteniendo sus aserciones de recuperación.
+
+## Correcciones solicitadas en la revisión del PR #21
+
+### Indicadores separados
+
+El endpoint del dashboard devuelve `agendaReview` (reservas en `PAYMENT_REVIEW`) y `financialReview` (intentos con `reviewRequired = true`, excluyendo `financialStatus = REFUNDED`). El segundo indicador no filtra por estado, fecha o pago principal de la reserva: incluye duplicados de reservas confirmadas, devoluciones de canceladas, parciales, contracargos e históricos sin verificar. Una devolución completa deja de sumar aunque exista un indicador administrativo antiguo. El panel presenta ambos contadores por separado. No se modifica el agregado mensual de ingresos ni se aborda PAY-005.
+
+### Contrato de conciliación
+
+Los campos son siempre explícitos, también cuando no hay pagos o todos fallan:
+
+| Campo | Significado |
+| --- | --- |
+| `checked` | Intentos cuya consulta se ha intentado, sin duplicar IDs de búsqueda y base local. No implica respuesta válida. |
+| `verified` | Observaciones válidas aplicadas; incluye estados legítimos del proveedor que no representan devolución. |
+| `duplicates` | Observaciones válidas idénticas a la evidencia almacenada, sin cambio financiero. |
+| `failed` | Errores de consulta/aplicación, identidad contradictoria o regresiones monetarias. |
+| `ignored` | Eventos no aplicables, incluidos eventos anteriores a la evidencia persistida. |
+| `insufficient` | Campos indispensables ausentes/inválidos o evidencia financiera insuficiente/contradictoria. |
+| `searchFailed` | Falló la búsqueda; aun así se consultaron los intentos conocidos. Puede faltar descubrir otros pagos. |
+
+Las cinco categorías por intento son excluyentes: `checked = verified + duplicates + failed + ignored + insufficient`. Un lote parcial no lanza un error que esconda las verificaciones logradas: devuelve el detalle. La interfaz usa una acción específica en ambas ubicaciones, sin `save()` ni el mensaje «Cambios guardados». Muestra todos los contadores y advierte «Conciliación incompleta» ante errores, información insuficiente, ignorados o fallo de búsqueda. Una búsqueda vacía sin errores tampoco se anuncia como una devolución. Los detalles del pago se actualizan después de consultar.
+
+### Respuestas defensivas del proveedor
+
+Se elimina el valor implícito `pending` y el reemplazo de fecha de actualización por fecha de creación. El adaptador valida ID, referencia, estado reconocido, importe numérico positivo, moneda y fecha de actualización válida; `apply()` repite la validación para proteger también proveedores simulados y otros invocadores internos. No se convierten cadenas de importe a números ni se inventan estados.
+
+Para un intento existente, totales de devolución ausentes, fuera de rango o incompatibles con el estado no sobrescriben la evidencia. Una respuesta con fecha igual y contenido financiero contradictorio tampoco se considera un duplicado válido. Una regresión desde un pago cobrado a un estado previo como `pending` conserva el registro anterior. Las respuestas defectuosas no cambian `APPLIED`, `reviewRequired`, reserva, fechas, auditoría ni notificaciones de un pago previamente aplicado. Se registran diagnósticos estructurados sin respuesta cruda ni credenciales. Una observación nueva con estado reconocido y sin total de devolución puede conservarse como `UNVERIFIED`, pero se cuenta como insuficiente, nunca como verificación satisfactoria.
+
+No requiere otra migración. Se mantienen las pruebas anteriores y se ajustan únicamente las expectativas del contrato de conciliación: los fallos totales ahora devuelven contadores, y los eventos antiguos cuentan como ignorados en lugar de duplicados. Las regresiones nuevas cubren dashboard, respuesta parcial, búsqueda fallida con/sin intentos conocidos, campos ausentes, contradicciones, preservación exacta de evidencia previa, adaptador SDK simulado y presentación en frontend.
+
+Resultados finales de esta revisión (2026-12-10), nuevamente con PostgreSQL 16 y Mailpit 1.27.4 descartables, sin credenciales ni operaciones reales de Mercado Pago:
+
+| Comando | Resultado |
+| --- | --- |
+| `npm run db:generate` | Correcto, sin nueva migración |
+| `npm run typecheck` | Correcto |
+| `npm test` | 25 pruebas aprobadas |
+| `npm run test:integration` | 59 pruebas aprobadas |
+| `npm run test:coverage` | 84 pruebas aprobadas; líneas 91,79 %, ramas 91,32 % |
+| `npm run build` | Backend y Next.js correctos |
+| `npm run test:frontend` | 16 pruebas aprobadas |
+| `git diff --check` | Correcto |
+| `node scripts/check-structure.mjs` | Correcto |
+
+Los primeros intentos detectaron que los contenedores se habían detenido al reanudar la sesión y que faltaba el build de producción para el test de la ruta de retorno. Se reiniciaron solo los servicios descartables, se generó el build y se repitieron las suites; la tabla muestra esos resultados finales. No se eliminó ninguna prueba anterior.
 
 ## Límites y riesgos pendientes
 
