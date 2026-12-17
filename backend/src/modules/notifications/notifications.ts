@@ -3,6 +3,7 @@ import nodemailer from 'nodemailer';
 import { DateTime } from 'luxon';
 import { Database, lock } from '../../common/database';
 import { renderEmail } from './email-template';
+import { isEmailJobCurrent, tryEmailJobLock } from './email-job-state';
 @Injectable()
 export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setInterval>;
@@ -77,9 +78,7 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
               orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
             });
             for (const candidate of candidates) {
-              const [guard] = await tx.$queryRaw<{ acquired: boolean }[]>`
-                SELECT pg_try_advisory_xact_lock(hashtext(${`email-job:${candidate.id}`})) AS acquired`;
-              if (!guard.acquired) continue;
+              if (!(await tryEmailJobLock(tx, candidate.key))) continue;
               // Invalidation may delete a selected row before lease acquisition.
               const claimed = await tx.emailJob.updateMany({
                 where: { id: candidate.id, sentAt: null, attempts: candidate.attempts },
@@ -94,9 +93,7 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
           // A recovered lease cannot start another send while this guard is held.
           await this.db.$transaction(
             async (guard) => {
-              const [held] = await guard.$queryRaw<{ acquired: boolean }[]>`
-              SELECT pg_try_advisory_xact_lock(hashtext(${`email-job:${job.id}`})) AS acquired`;
-              if (!held.acquired) return;
+              if (!(await tryEmailJobLock(guard, job.key))) return;
               const ownership = { id: job.id, attempts: job.attempts + 1, sentAt: null };
               let delivery: Promise<unknown> | undefined;
               await this.db.$transaction(async (tx) => {
@@ -106,22 +103,9 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
                 const current = await tx.emailJob.findFirst({ where: ownership });
                 if (!current || !current.leaseUntil || current.leaseUntil.getTime() <= Date.now())
                   return;
-                if (current.key.startsWith('reminder:')) {
-                  const match = /^reminder:([0-9a-f-]{36}):(.+)$/i.exec(current.key);
-                  const reservation = match
-                    ? await tx.reservation.findUnique({ where: { id: match[1] } })
-                    : null;
-                  if (
-                    !reservation ||
-                    reservation.status !== 'CONFIRMED' ||
-                    reservation.startsAt.toISOString() !== match![2] ||
-                    reservation.startsAt.getTime() <= Date.now() ||
-                    reservation.startsAt.getTime() >= Date.now() + 24 * 3600_000 ||
-                    reservation.customerEmail !== current.to
-                  ) {
-                    await tx.emailJob.deleteMany({ where: ownership });
-                    return;
-                  }
+                if (!(await isEmailJobCurrent(tx, current))) {
+                  await tx.emailJob.deleteMany({ where: ownership });
+                  return;
                 }
                 // Linearization point: invoking sendMail while agenda is locked.
                 // Do not await SMTP here. Later mutations cannot recall an initiated send.
@@ -150,14 +134,23 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
                   data: { sentAt: new Date(), leaseUntil: null },
                 });
               } catch {
-                await this.db.emailJob.updateMany({
-                  where: ownership,
-                  data: {
-                    leaseUntil: null,
-                    availableAt: new Date(
-                      Date.now() + Math.min(3600, 2 ** job.attempts * 30) * 1000,
-                    ),
-                  },
+                await this.db.$transaction(async (tx) => {
+                  await lock(tx, 'agenda');
+                  // Invalidation preserved the active row. After a failed send,
+                  // discard it only if it is still obsolete; otherwise keep backoff.
+                  if (!(await isEmailJobCurrent(tx, job))) {
+                    await tx.emailJob.deleteMany({ where: ownership });
+                    return;
+                  }
+                  await tx.emailJob.updateMany({
+                    where: ownership,
+                    data: {
+                      leaseUntil: null,
+                      availableAt: new Date(
+                        Date.now() + Math.min(3600, 2 ** job.attempts * 30) * 1000,
+                      ),
+                    },
+                  });
                 });
                 console.error(JSON.stringify({ event: 'email_delivery_failed', jobId: job.id }));
               }

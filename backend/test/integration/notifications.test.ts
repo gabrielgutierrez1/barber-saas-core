@@ -516,7 +516,11 @@ test('MAIL-003: concurrencia determinista de recordatorios', { timeout: 90_000 }
       delivered.push(mail);
     };
     assert.equal(delivered.filter((m) => String(m.subject).includes('Recordatorio')).length, 1);
-    assert.equal(await db.emailJob.count({ where: { key: { startsWith: 'reminder:' } } }), 0);
+    const sent = await db.emailJob.findFirstOrThrow({
+      where: { key: { startsWith: 'reminder:' } },
+    });
+    assert.ok(sent.sentAt, 'la cancelación conserva el resultado del envío ya iniciado');
+    assert.equal(sent.attempts, 1);
   });
   for (const change of ['cancel', 'move'] as const) {
     await t.test(`fallo SMTP concurrente con ${change} no resucita el trabajo`, async () => {
@@ -588,6 +592,347 @@ test('MAIL-003: concurrencia determinista de recordatorios', { timeout: 90_000 }
       const job = await db.emailJob.findFirstOrThrow();
       assert.equal(job.attempts, 1);
       assert.ok(job.sentAt);
+    },
+  );
+  const freshJob = (id: string) => db.emailJob.findUniqueOrThrow({ where: { id } });
+  const reminderKey = (r: { id: string; startsAt: Date }) =>
+    `reminder:${r.id}:${r.startsAt.toISOString()}`;
+  const moveTo = (id: string, startsAt: Date, professionalId = professional.id) => {
+    const local = DateTime.fromJSDate(startsAt).setZone('America/Santiago');
+    return reservations.move(
+      id,
+      { date: local.toISODate()!, time: local.toFormat('HH:mm'), professionalId },
+      'owner',
+    );
+  };
+  const reviewAndConfirm = async (id: string, inspectReview: () => Promise<void>) => {
+    await payments.apply({
+      id: randomUUID(),
+      externalReference: id,
+      amount: 1,
+      currency: 'CLP',
+      status: 'approved',
+      refundedAmount: 0,
+      updatedAt: new Date(),
+    });
+    assert.equal(
+      (await db.reservation.findUniqueOrThrow({ where: { id } })).status,
+      'PAYMENT_REVIEW',
+    );
+    await inspectReview();
+    const validPaymentId = randomUUID();
+    await payments.apply({
+      id: validPaymentId,
+      externalReference: id,
+      amount: 12000,
+      currency: 'CLP',
+      status: 'approved',
+      refundedAmount: 0,
+      updatedAt: new Date(),
+    });
+    await reservations.review(
+      id,
+      { status: 'CONFIRMED', note: 'Pago verificado', paymentAttemptId: validPaymentId },
+      'owner',
+    );
+    assert.equal((await db.reservation.findUniqueOrThrow({ where: { id } })).status, 'CONFIRMED');
+  };
+
+  const { JwtService } = await import('@nestjs/jwt');
+  const owner = await db.user.create({
+    data: {
+      name: 'Owner MAIL-003',
+      email: 'owner-mail003@example.test',
+      passwordHash: 'unused-test-hash',
+      role: 'OWNER',
+    },
+  });
+  const staff = await db.user.create({
+    data: {
+      name: 'Staff MAIL-003',
+      email: 'staff-mail003@example.test',
+      passwordHash: 'unused-test-hash',
+      role: 'STAFF',
+    },
+  });
+  const ownerToken = await app.get(JwtService).signAsync({ sub: owner.id, version: 0 });
+  const staffToken = await app.get(JwtService).signAsync({ sub: staff.id, version: 0 });
+  const retry = async (id: string, token = ownerToken) => {
+    const response = await fetch(`${await app.getUrl()}/api/admin/notifications/${id}/retry`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(5000),
+    });
+    await response.text();
+    return response.status;
+  };
+  await t.test(
+    'reintento administrativo no roba el octavo envío activo con lease vencido',
+    async () => {
+      await clear();
+      const r = await create();
+      const job = await db.emailJob.create({
+        data: {
+          key: reminderKey(r),
+          to: r.customerEmail,
+          subject: 'Recordatorio',
+          text: 'Prueba',
+          attempts: 7,
+        },
+      });
+      const entered = barrier(),
+        finish = barrier();
+      smtp = async (mail) => {
+        delivered.push(mail);
+        entered.resolve();
+        await finish.promise;
+      };
+      const ticking = worker.tick();
+      await entered.promise;
+      try {
+        await db.emailJob.update({ where: { id: job.id }, data: { leaseUntil: new Date(0) } });
+        assert.equal(await retry(job.id), 409);
+        assert.equal((await freshJob(job.id)).attempts, 8);
+        await other.tick();
+        assert.equal(delivered.length, 1);
+      } finally {
+        finish.resolve();
+        await ticking;
+      }
+      await ticking;
+      assert.ok((await freshJob(job.id)).sentAt);
+      assert.equal((await freshJob(job.id)).attempts, 8);
+      assert.equal(await retry(job.id), 409);
+      await other.tick();
+      await worker.tick();
+      assert.equal(delivered.length, 1);
+      smtp = async (mail) => {
+        delivered.push(mail);
+      };
+    },
+  );
+  await t.test(
+    'reintento agotado legítimo, OwnerGuard y exclusión de enlaces privados',
+    async () => {
+      await clear();
+      const job = await db.emailJob.create({
+        data: {
+          key: 'reservation:exhausted',
+          to: 'retry@example.test',
+          subject: 'Reserva',
+          text: 'Prueba',
+          attempts: 8,
+        },
+      });
+      assert.equal(await retry(job.id, ''), 401);
+      assert.equal(await retry(job.id, staffToken), 403);
+      assert.equal((await freshJob(job.id)).attempts, 8);
+      assert.equal(await retry(job.id), 201);
+      assert.equal((await freshJob(job.id)).attempts, 0);
+      await worker.tick();
+      assert.ok((await freshJob(job.id)).sentAt);
+      assert.equal(delivered.length, 1);
+      for (const key of ['reset:private', 'booking-access:private']) {
+        const restricted = await db.emailJob.create({
+          data: {
+            key,
+            to: 'private@example.test',
+            subject: 'Acceso',
+            text: 'Prueba',
+            attempts: 8,
+          },
+        });
+        assert.equal(await retry(restricted.id), 409);
+        assert.equal((await freshJob(restricted.id)).attempts, 8);
+      }
+    },
+  );
+
+  const substitute = await db.professional.create({
+    data: {
+      name: 'Otro profesional',
+      openingHour: 0,
+      closingHour: 24,
+      workDays: [1, 2, 3, 4, 5, 6, 7],
+      services: { connect: { id: service.id } },
+    },
+  });
+  for (const change of ['same-time', 'professional', 'review-cycle', 'away-and-back'] as const) {
+    await t.test(`identidad lógica conservada durante SMTP: ${change}`, async () => {
+      await clear();
+      const r = await create();
+      const entered = barrier(),
+        finish = barrier();
+      smtp = async (mail) => {
+        delivered.push(mail);
+        if (String(mail.subject).includes('Recordatorio')) {
+          entered.resolve();
+          await finish.promise;
+        }
+      };
+      const ticking = worker.tick();
+      await entered.promise;
+      const job = await db.emailJob.findUniqueOrThrow({ where: { key: reminderKey(r) } });
+      try {
+        await db.emailJob.update({ where: { id: job.id }, data: { leaseUntil: new Date(0) } });
+        if (change === 'same-time') await moveTo(r.id, r.startsAt);
+        if (change === 'professional') await moveTo(r.id, r.startsAt, substitute.id);
+        if (change === 'away-and-back') {
+          await moveTo(r.id, new Date(r.startsAt.getTime() + 3 * 3600_000));
+          assert.equal((await freshJob(job.id)).sentAt, null);
+          await moveTo(r.id, r.startsAt);
+        }
+        if (change === 'review-cycle')
+          await reviewAndConfirm(r.id, async () => {
+            assert.equal((await freshJob(job.id)).sentAt, null, 'revisión conserva fila activa');
+            await other.tick();
+          });
+        await other.tick();
+        assert.equal((await freshJob(job.id)).attempts, 1);
+        assert.equal(await db.emailJob.count({ where: { key: reminderKey(r) } }), 1);
+        assert.equal(
+          delivered.filter((mail) => String(mail.subject).includes('Recordatorio')).length,
+          1,
+        );
+      } finally {
+        finish.resolve();
+        await ticking;
+      }
+      await ticking;
+      smtp = async (mail) => {
+        delivered.push(mail);
+      };
+      assert.ok((await freshJob(job.id)).sentAt, 'el resultado persiste en la fila original');
+      await other.tick();
+      await worker.tick();
+      assert.equal(
+        delivered.filter((mail) => String(mail.subject).includes('Recordatorio')).length,
+        1,
+      );
+    });
+  }
+  await t.test(
+    'cambio de profesional sin envío activo conserva identidad, backoff e intentos',
+    async () => {
+      await clear();
+      const r = await create();
+      const availableAt = new Date(Date.now() + 3600_000);
+      const job = await db.emailJob.create({
+        data: {
+          key: reminderKey(r),
+          to: r.customerEmail,
+          subject: 'Recordatorio',
+          text: 'Prueba',
+          attempts: 8,
+          availableAt,
+        },
+      });
+      await moveTo(r.id, r.startsAt, substitute.id);
+      await moveTo(r.id, r.startsAt, substitute.id);
+      const unchanged = await freshJob(job.id);
+      assert.equal(unchanged.attempts, 8);
+      assert.deepEqual(unchanged.availableAt, availableAt);
+      await other.tick();
+      assert.equal(
+        delivered.filter((mail) => String(mail.subject).includes('Recordatorio')).length,
+        0,
+      );
+    },
+  );
+  await t.test(
+    'fallo tras revisión y reconfirmación conserva backoff y permite reintento posterior',
+    async () => {
+      await clear();
+      const r = await create();
+      const entered = barrier(),
+        finish = barrier();
+      smtp = async (mail) => {
+        if (String(mail.subject).includes('Recordatorio')) {
+          entered.resolve();
+          await finish.promise;
+          throw new Error('fallo SMTP controlado');
+        }
+        delivered.push(mail);
+      };
+      const ticking = worker.tick();
+      await entered.promise;
+      const job = await db.emailJob.findUniqueOrThrow({ where: { key: reminderKey(r) } });
+      try {
+        await reviewAndConfirm(r.id, async () => {
+          await other.tick();
+        });
+      } finally {
+        finish.resolve();
+        await ticking;
+      }
+      await ticking;
+      const failed = await freshJob(job.id);
+      assert.equal(failed.sentAt, null);
+      assert.equal(failed.attempts, 1);
+      assert.equal(failed.leaseUntil, null);
+      assert.ok(failed.availableAt.getTime() > Date.now());
+      smtp = async (mail) => {
+        delivered.push(mail);
+      };
+      await other.tick();
+      assert.equal(
+        delivered.filter((mail) => String(mail.subject).includes('Recordatorio')).length,
+        0,
+      );
+      await db.emailJob.update({ where: { id: job.id }, data: { availableAt: new Date(0) } });
+      await other.tick();
+      assert.equal((await freshJob(job.id)).attempts, 2);
+      assert.ok((await freshJob(job.id)).sentAt);
+      await worker.tick();
+      assert.equal(
+        delivered.filter((mail) => String(mail.subject).includes('Recordatorio')).length,
+        1,
+      );
+    },
+  );
+  await t.test(
+    'otro horario permite entrega nueva y conserva éxito del horario anterior',
+    async () => {
+      await clear();
+      const r = await create();
+      const entered = barrier(),
+        finish = barrier();
+      let first = true;
+      smtp = async (mail) => {
+        delivered.push(mail);
+        if (first && String(mail.subject).includes('Recordatorio')) {
+          first = false;
+          entered.resolve();
+          await finish.promise;
+        }
+      };
+      const ticking = worker.tick();
+      await entered.promise;
+      const job = await db.emailJob.findUniqueOrThrow({ where: { key: reminderKey(r) } });
+      try {
+        await moveTo(r.id, new Date(r.startsAt.getTime() + 3 * 3600_000));
+        await other.tick();
+        assert.equal(
+          delivered.filter((mail) => String(mail.subject).includes('Recordatorio')).length,
+          2,
+        );
+      } finally {
+        finish.resolve();
+        await ticking;
+      }
+      await ticking;
+      assert.ok((await freshJob(job.id)).sentAt);
+      const reminders = await db.emailJob.findMany({ where: { key: { startsWith: 'reminder:' } } });
+      assert.equal(reminders.length, 2);
+      assert.ok(reminders.every((job) => job.sentAt && job.attempts === 1));
+      await other.tick();
+      assert.equal(
+        delivered.filter((mail) => String(mail.subject).includes('Recordatorio')).length,
+        2,
+      );
+      smtp = async (mail) => {
+        delivered.push(mail);
+      };
     },
   );
 });

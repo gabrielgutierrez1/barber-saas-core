@@ -26,11 +26,19 @@ import { AdminGuard, AdminRequest, AuthModule, hashToken, OwnerGuard } from '../
 import { SearchDto } from '../experience/dtos';
 import { Prisma, Reservation } from '@prisma/client';
 import { Throttle } from '@nestjs/throttler';
+import { tryEmailJobLock } from '../notifications/email-job-state';
 // Caller holds agenda; invalidate in the same transaction as the reservation change.
 export async function invalidateReminders(tx: Tx, id: string) {
-  await tx.emailJob.deleteMany({
+  const pending = await tx.emailJob.findMany({
     where: { key: { startsWith: `reminder:${id}:` }, sentAt: null },
+    select: { id: true, key: true },
   });
+  for (const job of pending) {
+    // Keep active rows so SMTP can persist its result and generation cannot
+    // recreate the same key. A sender that has not started will revalidate.
+    if (await tryEmailJobLock(tx, job.key))
+      await tx.emailJob.deleteMany({ where: { id: job.id, sentAt: null } });
+  }
 }
 export async function notifyReservation(tx: Tx, r: Reservation, event: string) {
   const salon = await tx.salon.findUniqueOrThrow({ where: { id: 1 } });
@@ -310,7 +318,9 @@ export class ReservationsService {
           note: `${r.startsAt.toISOString()} -> ${startsAt.toISOString()}`,
         },
       });
-      await invalidateReminders(tx, id);
+      // The reminder contains no professional name; the same start is the same reminder.
+      if (r.startsAt.getTime() !== updated.startsAt.getTime())
+        await invalidateReminders(tx, id);
       await notifyReservation(tx, updated, `Reprogramada ${startsAt.toISOString()}`);
       return { ok: true };
     });

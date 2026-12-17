@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Database, lock } from '../../common/database';
+import { tryEmailJobLock } from '../notifications/email-job-state';
 import { busyWhere, effectiveStatus } from '../../common/time';
 import { AdminGuard, AdminRequest, AuthModule, hashToken, OwnerGuard } from '../auth/auth';
 import { AgendaDto, ContentDto, CustomerQueryDto, NotificationSearchDto, PaymentSearchDto, ProfileDto, RecoverBookingDto } from './dtos';
@@ -168,7 +169,12 @@ export class ExperienceController {
     return { items, total, page: dto.page, pageSize: 25, smtpConfigured: Boolean(process.env.SMTP_HOST) };
   }
   @Post('notifications/:id/retry') @UseGuards(OwnerGuard) async retry(@Param('id', ParseUUIDPipe) id: string) {
-    const result = await this.db.emailJob.updateMany({ where: { id, sentAt: null, attempts: { gte: 8 }, OR: [{ leaseUntil: null }, { leaseUntil: { lt: new Date() } }], NOT: { OR: [{ key: { startsWith: 'reset:' } }, { key: { startsWith: 'booking-access:' } }] } }, data: { attempts: 0, availableAt: new Date(), leaseUntil: null } });
+    const result = await this.db.$transaction(async tx => {
+      const job = await tx.emailJob.findUnique({ where: { id } });
+      if (!job || !(await tryEmailJobLock(tx, job.key)))
+        throw new ConflictException('El correo no existe o tiene un envío activo.');
+      return tx.emailJob.updateMany({ where: { id, sentAt: null, attempts: { gte: 8 }, OR: [{ leaseUntil: null }, { leaseUntil: { lt: new Date() } }], NOT: { OR: [{ key: { startsWith: 'reset:' } }, { key: { startsWith: 'booking-access:' } }] } }, data: { attempts: 0, availableAt: new Date(), leaseUntil: null } });
+    });
     if (!result.count) throw new ConflictException('Solo se reintentan correos fallidos de reservas. Para enlaces de acceso solicita uno nuevo.');
     return { ok: true };
   }
