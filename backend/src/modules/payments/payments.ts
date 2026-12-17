@@ -30,6 +30,7 @@ import { busyWhere, effectiveStatus } from '../../common/time';
 import { AdminGuard, AuthModule, OwnerGuard } from '../auth/auth';
 import {
   notifyReservation,
+  invalidateReminders,
   ReservationsModule,
   ReservationsService,
 } from '../reservations/reservations';
@@ -420,11 +421,13 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         p.status === 'approved' &&
         (financialStatus === 'PARTIAL_REFUND' || financialStatus === 'UNVERIFIED')
       ) {
-        if (isPrimary && r.status !== 'CANCELLED')
+        if (isPrimary && r.status !== 'CANCELLED') {
           await tx.reservation.update({
             where: { id: r.id },
             data: { status: 'PAYMENT_REVIEW', reviewHoldsSlot: holds },
           });
+          await invalidateReminders(tx, r.id);
+        }
         return financialStatus === 'UNVERIFIED' ? { insufficient: true } : { review: true };
       }
       if (
@@ -460,6 +463,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
               reviewHoldsSlot: holds,
             },
           });
+          await invalidateReminders(tx, r.id);
         }
         await notifyReservation(tx, r, 'Pago con importe inconsistente en revisión');
         return { review: true };
@@ -487,6 +491,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
             reviewHoldsSlot: status === 'PAYMENT_REVIEW' && holds,
           },
         });
+        if (status === 'PAYMENT_REVIEW') await invalidateReminders(tx, r.id);
         await tx.paymentAttempt.update({
           where: { id: p.id },
           data: {
@@ -536,6 +541,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
             where: { id: r.id },
             data: { status: 'PAYMENT_REVIEW', reviewHoldsSlot: holds },
           });
+          await invalidateReminders(tx, r.id);
           await notifyReservation(tx, r, 'Devolución o contracargo en revisión');
         } else {
           if (r.status === 'PAYMENT_REVIEW' && r.reviewHoldsSlot && r.approvedPaymentId) {
