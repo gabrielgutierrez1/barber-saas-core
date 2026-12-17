@@ -228,3 +228,366 @@ test('cola de notificaciones: fallos, reintentos y reservas', { timeout: 60_000 
     assert.equal(send.mock.calls.length, count);
   });
 });
+
+const barrier = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+};
+
+test('MAIL-003: concurrencia determinista de recordatorios', { timeout: 90_000 }, async (t) => {
+  restoreEnvironment(t, ['SMTP_HOST', 'SMTP_FROM']);
+  process.env.SMTP_HOST = 'smtp.invalid';
+  process.env.SMTP_FROM = 'test@example.test';
+  const { db, worker, app } = await testApp(t);
+  const { Database } = await import('../../dist/common/database.js');
+  const { NotificationsService } = await import(
+    '../../dist/modules/notifications/notifications.js'
+  );
+  const { ReservationsService } = await import('../../dist/modules/reservations/reservations.js');
+  const { PaymentsService } = await import('../../dist/modules/payments/payments.js');
+  const otherDb = new Database();
+  t.after(() => otherDb.$disconnect());
+  const other = new NotificationsService(otherDb);
+  const reservations = app.get(ReservationsService);
+  const payments = app.get(PaymentsService);
+  const service = await db.service.create({
+    data: { name: 'MAIL-003', price: 12000, durationMin: 30 },
+  });
+  const professional = await db.professional.create({
+    data: {
+      name: 'MAIL-003',
+      openingHour: 0,
+      closingHour: 24,
+      workDays: [1, 2, 3, 4, 5, 6, 7],
+      services: { connect: { id: service.id } },
+    },
+  });
+  const create = () =>
+    db.reservation.create({
+      data: {
+        serviceId: service.id,
+        professionalId: professional.id,
+        serviceName: service.name,
+        customerName: 'Prueba',
+        customerEmail: `${randomUUID()}@example.test`,
+        startsAt: DateTime.now().plus({ hours: 2 }).startOf('hour').toJSDate(),
+        endsAt: DateTime.now().plus({ hours: 2 }).startOf('hour').plus({ minutes: 30 }).toJSDate(),
+        expiresAt: new Date(),
+        bookingTokenHash: randomUUID(),
+        priceSnapshot: 12000,
+        status: 'CONFIRMED',
+      },
+    });
+  const delivered: nodemailer.SendMailOptions[] = [];
+  let smtp: (mail: nodemailer.SendMailOptions) => Promise<void> = async (mail) => {
+    delivered.push(mail);
+  };
+  t.mock.method(nodemailer, 'createTransport', () => ({
+    sendMail: (mail: nodemailer.SendMailOptions) => smtp(mail),
+  }));
+  const errors = t.mock.method(console, 'error', () => {});
+  const originalTransaction = db.$transaction;
+  const transaction = db.$transaction.bind(db);
+  // Pause after the lease transaction has COMMITTED, before the worker continues.
+  const pauseLease = (st: import('node:test').TestContext) => {
+    const reached = barrier(),
+      resume = barrier();
+    let paused = false;
+    db.$transaction = (async (...args: Parameters<typeof transaction>) => {
+      const result = await transaction(...args);
+      if (!paused && result && typeof result === 'object' && 'key' in result) {
+        paused = true;
+        reached.resolve();
+        await resume.promise;
+      }
+      return result;
+    }) as typeof db.$transaction;
+    st.after(() => {
+      db.$transaction = originalTransaction;
+    });
+    st.after(() => resume.resolve());
+    return { reached, resume };
+  };
+  const clear = async () => {
+    await db.emailJob.deleteMany();
+    await db.paymentAttempt.deleteMany();
+    await db.reservation.deleteMany();
+    delivered.length = 0;
+  };
+  await t.test('cancelación durante generación no recrea el trabajo', async (st) => {
+    await clear();
+    const r = await create();
+    const reached = barrier(),
+      resume = barrier();
+    const find = db.reservation.findMany.bind(db.reservation);
+    db.reservation.findMany = (async (...args: Parameters<typeof find>) => {
+      const rows = await find(...args);
+      reached.resolve();
+      await resume.promise;
+      return rows;
+    }) as typeof db.reservation.findMany;
+    st.after(() => {
+      db.reservation.findMany = find;
+    });
+    const ticking = worker.tick();
+    await reached.promise;
+    try {
+      await reservations.cancel(r.id, 'owner');
+    } finally {
+      resume.resolve();
+    }
+    await ticking;
+    assert.equal(await db.emailJob.count({ where: { key: { startsWith: 'reminder:' } } }), 0);
+    assert.equal(delivered.length, 1);
+    assert.match(String(delivered[0].subject), /cancelada/);
+  });
+  for (const change of ['cancel', 'move', 'review', 'delete', 'recipient', 'past'] as const) {
+    await t.test(`${change} después del lease y antes de SMTP`, async (st) => {
+      await clear();
+      const r = await create();
+      const gate = pauseLease(st);
+      const ticking = worker.tick();
+      await gate.reached.promise;
+      try {
+        if (change === 'cancel') await reservations.cancel(r.id, 'owner');
+        if (change === 'move') {
+          const next = DateTime.now()
+            .setZone('America/Santiago')
+            .plus({ hours: 5 })
+            .startOf('hour');
+          await reservations.move(
+            r.id,
+            {
+              date: next.toISODate()!,
+              time: next.toFormat('HH:mm'),
+              professionalId: professional.id,
+            },
+            'owner',
+          );
+        }
+        if (change === 'review') {
+          await payments.apply({
+            id: randomUUID(),
+            externalReference: r.id,
+            amount: 1,
+            currency: 'CLP',
+            status: 'approved',
+            refundedAmount: 0,
+            updatedAt: new Date(),
+          });
+          assert.equal(
+            (await db.reservation.findUniqueOrThrow({ where: { id: r.id } })).status,
+            'PAYMENT_REVIEW',
+          );
+          assert.equal(await db.emailJob.count({ where: { key: { startsWith: 'reminder:' } } }), 0);
+        }
+        if (change === 'delete') await db.emailJob.deleteMany();
+        if (change === 'recipient')
+          await db.reservation.update({
+            where: { id: r.id },
+            data: { customerEmail: 'changed@example.test' },
+          });
+        if (change === 'past')
+          await db.reservation.update({ where: { id: r.id }, data: { startsAt: new Date(0) } });
+        await db.emailJob.create({
+          data: {
+            key: `other:${randomUUID()}`,
+            to: 'other@example.test',
+            subject: 'Otro',
+            text: 'Continúa',
+          },
+        });
+      } finally {
+        gate.resume.resolve();
+      }
+      await ticking;
+      assert.equal(delivered.filter((m) => String(m.subject).includes('Recordatorio')).length, 0);
+      assert.ok(delivered.some((m) => m.to === 'other@example.test'));
+      assert.equal(
+        errors.mock.calls.filter((c) =>
+          String(c.arguments[0]).includes('notification_worker_failed'),
+        ).length,
+        0,
+      );
+    });
+  }
+  await t.test(
+    'eliminación entre selección y adquisición del lease permite continuar',
+    async () => {
+      await clear();
+      const r = await create();
+      await db.emailJob.create({
+        data: {
+          key: `reminder:${r.id}:${r.startsAt.toISOString()}`,
+          to: r.customerEmail,
+          subject: 'Recordatorio',
+          text: 'Prueba',
+          createdAt: new Date(0),
+        },
+      });
+      await db.emailJob.create({
+        data: {
+          key: 'other:selection',
+          to: 'other@example.test',
+          subject: 'Otro',
+          text: 'Siguiente',
+        },
+      });
+      const selected = barrier(),
+        resume = barrier();
+      let paused = false;
+      const extended = otherDb.$extends({
+        query: {
+          emailJob: {
+            async findMany({ args, query }) {
+              const rows = await query(args);
+              if (!paused && rows.length) {
+                paused = true;
+                selected.resolve();
+                await resume.promise;
+              }
+              return rows;
+            },
+          },
+        },
+      });
+      const selectedWorker = new NotificationsService(extended as unknown as typeof db);
+      const ticking = selectedWorker.tick();
+      await selected.promise;
+      try {
+        await reservations.cancel(r.id, 'owner');
+      } finally {
+        resume.resolve();
+      }
+      await ticking;
+      assert.ok(delivered.some((mail) => mail.to === 'other@example.test'));
+      assert.equal(delivered.filter((m) => String(m.subject).includes('Recordatorio')).length, 0);
+      assert.equal(delivered.filter((m) => String(m.subject).includes('cancelada')).length, 1);
+      assert.equal(
+        errors.mock.calls.filter((c) =>
+          String(c.arguments[0]).includes('notification_worker_failed'),
+        ).length,
+        0,
+      );
+    },
+  );
+  await t.test('propietario antiguo no envía después de recuperar el lease', async (st) => {
+    await clear();
+    await create();
+    const gate = pauseLease(st);
+    const ticking = worker.tick();
+    await gate.reached.promise;
+    try {
+      await db.emailJob.updateMany({ data: { leaseUntil: new Date(0) } });
+      await other.tick();
+    } finally {
+      gate.resume.resolve();
+    }
+    await ticking;
+    assert.equal(delivered.length, 1);
+    assert.equal((await db.emailJob.findFirstOrThrow()).attempts, 2);
+  });
+  await t.test('dos instancias, lease vencido durante SMTP y agenda disponible', async () => {
+    await clear();
+    const r = await create();
+    const entered = barrier(),
+      finish = barrier();
+    smtp = async (mail) => {
+      delivered.push(mail);
+      entered.resolve();
+      await finish.promise;
+    };
+    const ticking = worker.tick();
+    await entered.promise;
+    try {
+      await db.emailJob.updateMany({ data: { leaseUntil: new Date(0) } });
+      await other.tick();
+      assert.equal(delivered.length, 1, 'guard impide recuperar un envío activo');
+      // Must finish BEFORE SMTP resolves: the global agenda lock is not held.
+      await reservations.cancel(r.id, 'owner');
+    } finally {
+      finish.resolve();
+    }
+    await ticking;
+    smtp = async (mail) => {
+      delivered.push(mail);
+    };
+    assert.equal(delivered.filter((m) => String(m.subject).includes('Recordatorio')).length, 1);
+    assert.equal(await db.emailJob.count({ where: { key: { startsWith: 'reminder:' } } }), 0);
+  });
+  for (const change of ['cancel', 'move'] as const) {
+    await t.test(`fallo SMTP concurrente con ${change} no resucita el trabajo`, async () => {
+      await clear();
+      const r = await create();
+      const entered = barrier(),
+        fail = barrier();
+      smtp = async (mail) => {
+        if (String(mail.subject).includes('Recordatorio')) {
+          entered.resolve();
+          await fail.promise;
+          throw new Error('SMTP controlado');
+        }
+        delivered.push(mail);
+      };
+      const ticking = worker.tick();
+      await entered.promise;
+      try {
+        if (change === 'cancel') await reservations.cancel(r.id, 'owner');
+        else {
+          const next = DateTime.now()
+            .setZone('America/Santiago')
+            .plus({ hours: 5 })
+            .startOf('hour');
+          await reservations.move(
+            r.id,
+            {
+              date: next.toISODate()!,
+              time: next.toFormat('HH:mm'),
+              professionalId: professional.id,
+            },
+            'owner',
+          );
+        }
+      } finally {
+        fail.resolve();
+      }
+      await ticking;
+      smtp = async (mail) => {
+        delivered.push(mail);
+      };
+      await worker.tick();
+      assert.equal(
+        await db.emailJob.count({ where: { key: `reminder:${r.id}:${r.startsAt.toISOString()}` } }),
+        0,
+      );
+      assert.equal(
+        delivered.filter((m) => String(m.subject).includes('Recordatorio')).length,
+        change === 'move' ? 1 : 0,
+      );
+    });
+  }
+  await t.test(
+    'dos instancias seleccionan el mismo recordatorio; envío normal único',
+    async (st) => {
+      await clear();
+      await create();
+      const gate = pauseLease(st);
+      const ticking = worker.tick();
+      await gate.reached.promise;
+      try {
+        await other.tick();
+      } finally {
+        gate.resume.resolve();
+      }
+      await ticking;
+      await other.tick();
+      assert.equal(delivered.length, 1);
+      const job = await db.emailJob.findFirstOrThrow();
+      assert.equal(job.attempts, 1);
+      assert.ok(job.sentAt);
+    },
+  );
+});

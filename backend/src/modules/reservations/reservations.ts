@@ -26,6 +26,12 @@ import { AdminGuard, AdminRequest, AuthModule, hashToken, OwnerGuard } from '../
 import { SearchDto } from '../experience/dtos';
 import { Prisma, Reservation } from '@prisma/client';
 import { Throttle } from '@nestjs/throttler';
+// Caller holds agenda; invalidate in the same transaction as the reservation change.
+export async function invalidateReminders(tx: Tx, id: string) {
+  await tx.emailJob.deleteMany({
+    where: { key: { startsWith: `reminder:${id}:` }, sentAt: null },
+  });
+}
 export async function notifyReservation(tx: Tx, r: Reservation, event: string) {
   const salon = await tx.salon.findUniqueOrThrow({ where: { id: 1 } });
   const date = DateTime.fromJSDate(r.startsAt).setZone(salon.timeZone).toFormat('dd/MM/yyyy HH:mm');
@@ -258,9 +264,7 @@ export class ReservationsService {
       const financialBefore = await tx.paymentAttempt.findMany({ where: { reservationId: id } });
       const paid = await tx.paymentAttempt.updateMany({ where: { reservationId: id, status: 'approved' }, data: { reviewRequired: true } });
       await tx.paymentAttempt.updateMany({ where: { reservationId: id, financialStatus: 'APPLIED' }, data: { financialStatus: 'REFUND_REQUIRED', reviewRequired: true } });
-      await tx.emailJob.deleteMany({
-        where: { key: { startsWith: `reminder:${id}:` }, sentAt: null },
-      });
+      await invalidateReminders(tx, id);
       await tx.auditEvent.create({
         data: {
           actorId: actor,
@@ -306,9 +310,7 @@ export class ReservationsService {
           note: `${r.startsAt.toISOString()} -> ${startsAt.toISOString()}`,
         },
       });
-      await tx.emailJob.deleteMany({
-        where: { key: { startsWith: `reminder:${id}:` }, sentAt: null },
-      });
+      await invalidateReminders(tx, id);
       await notifyReservation(tx, updated, `Reprogramada ${startsAt.toISOString()}`);
       return { ok: true };
     });

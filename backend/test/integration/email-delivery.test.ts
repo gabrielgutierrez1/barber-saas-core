@@ -16,7 +16,7 @@ test('SMTP real: recuperación completa mediante Mailpit', { timeout: 60_000 }, 
   delete process.env.SMTP_PASSWORD;
   process.env.SMTP_SECURE = 'false';
   process.env.SMTP_FROM = 'Salón SMTP <no-reply@salon.test>';
-  const { db, worker, request } = await testApp(t);
+  const { db, worker, request, app } = await testApp(t);
   const email = `reset-${randomUUID()}@example.test`;
   await db.user.create({
     data: { name: 'Prueba SMTP', email, passwordHash: await bcrypt.hash('old-test-password', 4) },
@@ -87,4 +87,55 @@ test('SMTP real: recuperación completa mediante Mailpit', { timeout: 60_000 }, 
     );
     assert.equal((await request('login', { email, password })).status, 201);
   });
+  await t.test(
+    'MAIL-003: confirmación, cancelación y recuperación de reserva conservan entrega SMTP',
+    async () => {
+      const { notifyReservation, ReservationsService } = await import(
+        '../../dist/modules/reservations/reservations.js'
+      );
+      const { PublicExperienceController } = await import(
+        '../../dist/modules/experience/experience.js'
+      );
+      const service = await db.service.create({
+        data: { name: 'Corte correo', price: 12000, durationMin: 30 },
+      });
+      const professional = await db.professional.create({ data: { name: 'Correo' } });
+      const recipient = `booking-${randomUUID()}@example.test`;
+      const reservation = await db.reservation.create({
+        data: {
+          serviceId: service.id,
+          professionalId: professional.id,
+          serviceName: service.name,
+          customerName: 'Prueba',
+          customerEmail: recipient,
+          startsAt: new Date(Date.now() + 48 * 3600_000),
+          endsAt: new Date(Date.now() + 49 * 3600_000),
+          expiresAt: new Date(),
+          bookingTokenHash: randomUUID(),
+          priceSnapshot: 12000,
+          status: 'CONFIRMED',
+        },
+      });
+      await db.$transaction((tx) => notifyReservation(tx, reservation, 'Reserva confirmada'));
+      await app.get(ReservationsService).cancel(reservation.id, 'owner');
+      await app
+        .get(PublicExperienceController)
+        .recover({ reservationId: reservation.id, email: recipient });
+      await worker.tick();
+      await worker.tick();
+      const jobs = await db.emailJob.findMany({ where: { to: recipient } });
+      assert.equal(jobs.length, 3);
+      assert.ok(jobs.every((job) => job.sentAt && job.attempts === 1 && !job.leaseUntil));
+      const received = await read(`/api/v1/search?query=${encodeURIComponent(`to:${recipient}`)}`);
+      assert.equal(received.messages.length, 3);
+      for (const job of jobs) {
+        const matching = received.messages.filter(
+          (message: { Subject: string }) => message.Subject === job.subject,
+        );
+        assert.equal(matching.length, 1);
+        const message = await read(`/api/v1/message/${matching[0].ID}`);
+        assert.ok(message.Text.replaceAll('\r\n', '\n').trim() === job.text.trim());
+      }
+    },
+  );
 });
